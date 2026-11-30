@@ -60,7 +60,7 @@ static void describe_scale(char *buf, size_t n)
 
 static void set_title(void)
 {
-    char t[400], sc[64], fl[64];
+    char t[512], sc[64], fl[64];
     describe_scale(sc, sizeof sc);
     if (flt == FILTER_FSR) snprintf(fl, sizeof fl, "fsr, sharpen -%.2g stops", sharp);
     else snprintf(fl, sizeof fl, "%s", filter_names[flt]);
