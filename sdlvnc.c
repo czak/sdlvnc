@@ -20,7 +20,8 @@
  * bilinear, bicubic, lanczos3, fsr); Ctrl+Alt+S cycles FSR's sharpening strength.
  * The host cursor is hidden over the window (macOS draws its own).
  *
- * Usage: sdlvnc [host:display]   (default 127.0.0.1:1, i.e. port 5901)
+ * Usage: sdlvnc [host] [port]  or  sdlvnc host:port   (default 127.0.0.1 5901)
+ * The port is a TCP port, always (not a VNC display number).
  */
 #include <SDL.h>
 #include <rfb/rfbclient.h>
@@ -341,10 +342,34 @@ int main(int argc, char **argv)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 
-    char *def[] = { argv[0], "127.0.0.1:1", NULL };
-    if (argc < 2) { argv = def; argc = 2; }
+    const char *host = "127.0.0.1";
+    int port = 5901;
+    char *hostbuf = NULL;
+    if (argc > 3 || (argc > 1 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")))) {
+        fprintf(stderr, "usage: sdlvnc [host] [port]\n       sdlvnc host:port\n"
+                        "default 127.0.0.1 5901; port is a TCP port\n");
+        return argc > 3;
+    }
+    if (argc >= 2) {
+        char *colon = strrchr(argv[1], ':');
+        if (colon && argc == 2 && strchr(argv[1], ':') == colon) {   /* host:port, not IPv6 */
+            hostbuf = strndup(argv[1], colon - argv[1]);
+            host = hostbuf;
+            port = atoi(colon + 1);
+        } else {
+            host = argv[1];
+        }
+    }
+    if (argc == 3) port = atoi(argv[2]);
+    if (port <= 0 || port > 65535) { fprintf(stderr, "sdlvnc: bad port\n"); return 1; }
+    fprintf(stderr, "sdlvnc: connecting to %s port %d\n", host, port);
 
     rfbClient *cl = rfbGetClient(8, 3, 4);
+    free(cl->serverHost);
+    cl->serverHost = strdup(host);
+    cl->serverPort = port;
+    free(hostbuf);
+    argc = 1;   /* host/port already set; rfbInitClient must not parse them again */
     cl->MallocFrameBuffer = resize;
     cl->canHandleNewFBSize = TRUE;
     cl->GotFrameBufferUpdate = update;
