@@ -20,7 +20,8 @@
  * bilinear, bicubic, lanczos3, fsr); Ctrl+Alt+S cycles FSR's sharpening strength.
  * The host cursor is hidden over the window (macOS draws its own).
  *
- * Usage: sdlvnc [host] [port]  or  sdlvnc host:port   (default 127.0.0.1 5901)
+ * Usage: sdlvnc [-f filter] [-s stops] [host] [port]  or  ... host:port
+ *        (default 127.0.0.1 5901, filter nearest, sharpen 0.25)
  * The port is a TCP port, always (not a VNC display number).
  */
 #include <SDL.h>
@@ -28,12 +29,13 @@
 #include "render.h"
 #include <stdlib.h>
 #include <string.h>
+#include <getopt.h>
 
 static SDL_Window *win;
 static SDL_GLContext ctx;
 static enum filter flt = FILTER_NEAREST;
 static const float sharp_stops[] = { 0.0f, 0.25f, 0.5f, 1.0f, 2.0f };   /* 0 = strongest */
-static int sharp_i = 1;
+static float sharp = 0.25f;   /* current FSR sharpening, in stops */
 static int buttons, px, py, grabbed;
 static int gw, gh;          /* guest framebuffer size */
 static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
@@ -46,7 +48,7 @@ static void set_title(void)
     if (scale) snprintf(sc, sizeof sc, "%dx", scale);
     else snprintf(sc, sizeof sc, "fit %.0f%%, blurry", 100.0 * dst.w / gw);
     char fl[64];
-    if (flt == FILTER_FSR) snprintf(fl, sizeof fl, "fsr, sharpen -%.2g stops", sharp_stops[sharp_i]);
+    if (flt == FILTER_FSR) snprintf(fl, sizeof fl, "fsr, sharpen -%.2g stops", sharp);
     else snprintf(fl, sizeof fl, "%s", filter_names[flt]);
     snprintf(t, sizeof t, "%s [%s, %s]%s", name, sc, fl, grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
     SDL_SetWindowTitle(win, t);
@@ -74,7 +76,7 @@ static void layout(void)
         fprintf(stderr, "sdlvnc: guest %dx%d, window %dx%d, drawable %dx%d, scale %s%d, filter %s",
                 gw, gh, ww, wh, pw, ph, scale ? "" : "fit ", scale ? scale : 100 * dst.w / gw,
                 filter_names[flt]);
-        if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp_stops[sharp_i]);
+        if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp);
         fprintf(stderr, " (%s)\n", SDL_GetCurrentVideoDriver());
         set_title();
     }
@@ -211,7 +213,7 @@ static void present(void)
     SDL_GL_GetDrawableSize(win, &pw, &ph);
     /* below 1x, nearest would drop pixels: shrink with bilinear instead */
     enum filter f = (!scale && flt == FILTER_NEAREST) ? FILTER_BILINEAR : flt;
-    render_draw(f, sharp_stops[sharp_i], dst.x, dst.y, dst.w, dst.h, pw, ph);
+    render_draw(f, sharp, dst.x, dst.y, dst.w, dst.h, pw, ph);
     SDL_GL_SwapWindow(win);
     dirty = 0;
 }
@@ -298,7 +300,7 @@ static int handle(rfbClient *cl, SDL_Event *e)
                 flt = (flt + 1) % FILTER_COUNT;
                 fprintf(stderr, "sdlvnc: filter %s", filter_names[flt]);
                 if (flt == FILTER_FSR)
-                    fprintf(stderr, ", sharpen -%.2g stops", sharp_stops[sharp_i]);
+                    fprintf(stderr, ", sharpen -%.2g stops", sharp);
                 fprintf(stderr, "\n");
                 set_title();
                 dirty = 1;
@@ -307,9 +309,12 @@ static int handle(rfbClient *cl, SDL_Event *e)
         }
         if (k->scancode == SDL_SCANCODE_S && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
             if (e->type == SDL_KEYDOWN && !e->key.repeat) {
-                sharp_i = (sharp_i + 1) % (int)(sizeof sharp_stops / sizeof *sharp_stops);
+                /* next preset above the current value, wrapping to the strongest */
+                int n = sizeof sharp_stops / sizeof *sharp_stops, i = 0;
+                while (i < n && sharp_stops[i] <= sharp + 1e-4f) i++;
+                sharp = sharp_stops[i < n ? i : 0];
                 fprintf(stderr, "sdlvnc: fsr sharpen -%.2g stops (0 = strongest)%s\n",
-                        sharp_stops[sharp_i], flt == FILTER_FSR ? "" : " (only used by fsr)");
+                        sharp, flt == FILTER_FSR ? "" : " (only used by fsr)");
                 set_title();
                 dirty = 1;
             }
@@ -345,11 +350,41 @@ int main(int argc, char **argv)
     const char *host = "127.0.0.1";
     int port = 5901;
     char *hostbuf = NULL;
-    if (argc > 3 || (argc > 1 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")))) {
-        fprintf(stderr, "usage: sdlvnc [host] [port]\n       sdlvnc host:port\n"
-                        "default 127.0.0.1 5901; port is a TCP port\n");
-        return argc > 3;
+    static const char usage[] =
+        "usage: sdlvnc [-f filter] [-s stops] [host] [port]\n"
+        "       sdlvnc [-f filter] [-s stops] host:port\n"
+        "  host, port   default 127.0.0.1 5901; port is a TCP port\n"
+        "  -f filter    nearest (default), bilinear, bicubic, lanczos3, fsr\n"
+        "  -s stops     fsr sharpening, 0 = strongest .. 2 (default 0.25)\n"
+        "keys: Ctrl+Alt+F filter, Ctrl+Alt+S sharpening, Ctrl+Alt+G keyboard grab\n";
+    static const struct option longopts[] = {
+        { "filter", required_argument, 0, 'f' },
+        { "sharpen", required_argument, 0, 's' },
+        { "help", no_argument, 0, 'h' },
+        { 0, 0, 0, 0 } };
+    int c;
+    while ((c = getopt_long(argc, argv, "f:s:h", longopts, NULL)) != -1) {
+        switch (c) {
+        case 'f': {
+            int i = 0;
+            while (i < FILTER_COUNT && strcmp(optarg, filter_names[i])) i++;
+            if (i == FILTER_COUNT) { fprintf(stderr, "sdlvnc: unknown filter '%s'\n%s", optarg, usage); return 1; }
+            flt = i;
+            break;
+        }
+        case 's': {
+            char *end;
+            sharp = strtof(optarg, &end);
+            if (*end || sharp < 0.0f || sharp > 2.0f) { fprintf(stderr, "sdlvnc: -s takes 0 to 2\n"); return 1; }
+            break;
+        }
+        case 'h': fputs(usage, stdout); return 0;
+        default: fputs(usage, stderr); return 1;
+        }
     }
+    argc -= optind - 1;   /* positionals now at argv[1..] */
+    argv += optind - 1;
+    if (argc > 3) { fputs(usage, stderr); return 1; }
     if (argc >= 2) {
         char *colon = strrchr(argv[1], ':');
         if (colon && argc == 2 && strchr(argv[1], ':') == colon) {   /* host:port, not IPv6 */
@@ -362,7 +397,9 @@ int main(int argc, char **argv)
     }
     if (argc == 3) port = atoi(argv[2]);
     if (port <= 0 || port > 65535) { fprintf(stderr, "sdlvnc: bad port\n"); return 1; }
-    fprintf(stderr, "sdlvnc: connecting to %s port %d\n", host, port);
+    fprintf(stderr, "sdlvnc: connecting to %s port %d, filter %s", host, port, filter_names[flt]);
+    if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp);
+    fprintf(stderr, "\n");
 
     rfbClient *cl = rfbGetClient(8, 3, 4);
     free(cl->serverHost);
