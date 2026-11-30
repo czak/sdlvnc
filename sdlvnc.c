@@ -11,10 +11,9 @@
  *
  * Based on libvncserver's examples/client/SDLvncviewer.c (GPL-2.0-or-later).
  *
- * The window is resizable. The guest is drawn at the largest whole multiple that fits
- * (nearest neighbour, centred, black around it): a 1920x1080 guest fullscreen on 3840x2160
- * is an exact 2x. Only when the window is smaller than 1x is it shrunk to fit (blurry).
- * The window title shows the current scale.
+ * The window is resizable. The guest is scaled to fit (aspect kept, centred, black around
+ * it) by any factor: a 1920x1080 guest fullscreen on 3840x2160 is an exact 2x. The log
+ * and the window title show the scale and whether it is an exact whole number.
  *
  * Drawn with OpenGL ES 3 (render.c). Ctrl+Alt+F cycles the upscaling filter (nearest,
  * bilinear, bicubic, lanczos3, fsr); Ctrl+Alt+S cycles FSR's sharpening strength.
@@ -39,45 +38,65 @@ static float sharp = 0.25f;   /* current FSR sharpening, in stops */
 static int buttons, px, py, grabbed;
 static int gw, gh;          /* guest framebuffer size */
 static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
-static int scale;           /* whole-number scale, 0 = shrunk to fit */
 static char name[256] = "sdlvnc";
+
+/* "2x exact" or "1.873x" (+ what that means for the current filter) */
+static void describe_scale(char *buf, size_t n)
+{
+    int exact = dst.w % gw == 0 && dst.h % gh == 0 && dst.w / gw == dst.h / gh;
+    if (exact) {
+        snprintf(buf, n, "%dx exact", dst.w / gw);
+        return;
+    }
+    double sx = (double)dst.w / gw, sy = (double)dst.h / gh;
+    const char *note = "";
+    if (flt == FILTER_NEAREST)
+        note = sx < 1.0 ? ", below 1x: bilinear" : ", nearest: uneven pixels";
+    if (sx - sy > 0.0005 || sy - sx > 0.0005)
+        snprintf(buf, n, "%.3fx%.3f%s", sx, sy, note);
+    else
+        snprintf(buf, n, "%.3fx%s", sx, note);
+}
 
 static void set_title(void)
 {
-    char t[400], sc[32];
-    if (scale) snprintf(sc, sizeof sc, "%dx", scale);
-    else snprintf(sc, sizeof sc, "fit %.0f%%, blurry", 100.0 * dst.w / gw);
-    char fl[64];
+    char t[400], sc[64], fl[64];
+    describe_scale(sc, sizeof sc);
     if (flt == FILTER_FSR) snprintf(fl, sizeof fl, "fsr, sharpen -%.2g stops", sharp);
     else snprintf(fl, sizeof fl, "%s", filter_names[flt]);
     snprintf(t, sizeof t, "%s [%s, %s]%s", name, sc, fl, grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
     SDL_SetWindowTitle(win, t);
 }
 
-/* recompute dst/scale from the current drawable size */
-static void layout(void)
+static void log_state(const char *what)
+{
+    int ww, wh, pw, ph;
+    char sc[64];
+    SDL_GetWindowSize(win, &ww, &wh);
+    SDL_GL_GetDrawableSize(win, &pw, &ph);
+    describe_scale(sc, sizeof sc);
+    fprintf(stderr, "sdlvnc: %s: guest %dx%d, window %dx%d, drawable %dx%d, image %dx%d, scale %s, filter %s",
+            what, gw, gh, ww, wh, pw, ph, dst.w, dst.h, sc, filter_names[flt]);
+    if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp);
+    fprintf(stderr, " (%s)\n", SDL_GetCurrentVideoDriver());
+}
+
+/* fit the guest into the drawable, any factor, aspect kept */
+static void layout(int force_log)
 {
     int pw, ph;
     SDL_GL_GetDrawableSize(win, &pw, &ph);
-    int s = pw / gw < ph / gh ? pw / gw : ph / gh;
-    int old = scale, oldw = dst.w;
-    if (s >= 1) {
-        scale = s;
-        dst.w = gw * s; dst.h = gh * s;
+    SDL_Rect old = dst;
+    if ((long)pw * gh <= (long)ph * gw) {   /* width-limited */
+        dst.w = pw;
+        dst.h = (int)((long)gh * pw / gw);
     } else {
-        double f = (double)pw / gw < (double)ph / gh ? (double)pw / gw : (double)ph / gh;
-        scale = 0;
-        dst.w = (int)(gw * f); dst.h = (int)(gh * f);
+        dst.h = ph;
+        dst.w = (int)((long)gw * ph / gh);
     }
     dst.x = (pw - dst.w) / 2; dst.y = (ph - dst.h) / 2;
-    if (scale != old || dst.w != oldw) {
-        int ww, wh;
-        SDL_GetWindowSize(win, &ww, &wh);
-        fprintf(stderr, "sdlvnc: guest %dx%d, window %dx%d, drawable %dx%d, scale %s%d, filter %s",
-                gw, gh, ww, wh, pw, ph, scale ? "" : "fit ", scale ? scale : 100 * dst.w / gw,
-                filter_names[flt]);
-        if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp);
-        fprintf(stderr, " (%s)\n", SDL_GetCurrentVideoDriver());
+    if (force_log || dst.w != old.w || dst.h != old.h) {
+        log_state("resize");
         set_title();
     }
 }
@@ -193,8 +212,7 @@ static rfbBool resize(rfbClient *cl)
     }
     render_guest_size(w, h);
 
-    scale = -1;   /* force a log line */
-    layout();
+    layout(1);
     return TRUE;
 }
 
@@ -212,7 +230,7 @@ static void present(void)
     int pw, ph;
     SDL_GL_GetDrawableSize(win, &pw, &ph);
     /* below 1x, nearest would drop pixels: shrink with bilinear instead */
-    enum filter f = (!scale && flt == FILTER_NEAREST) ? FILTER_BILINEAR : flt;
+    enum filter f = (dst.w < gw && flt == FILTER_NEAREST) ? FILTER_BILINEAR : flt;
     render_draw(f, sharp, dst.x, dst.y, dst.w, dst.h, pw, ph);
     SDL_GL_SwapWindow(win);
     dirty = 0;
@@ -265,7 +283,7 @@ static int handle(rfbClient *cl, SDL_Event *e)
     case SDL_WINDOWEVENT:
         if (e->window.event == SDL_WINDOWEVENT_EXPOSED ||
             e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-            layout();
+            layout(0);
             dirty = 1;
             present();
         }
@@ -298,10 +316,7 @@ static int handle(rfbClient *cl, SDL_Event *e)
         if (k->scancode == SDL_SCANCODE_F && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
             if (e->type == SDL_KEYDOWN && !e->key.repeat) {
                 flt = (flt + 1) % FILTER_COUNT;
-                fprintf(stderr, "sdlvnc: filter %s", filter_names[flt]);
-                if (flt == FILTER_FSR)
-                    fprintf(stderr, ", sharpen -%.2g stops", sharp);
-                fprintf(stderr, "\n");
+                log_state("filter");
                 set_title();
                 dirty = 1;
             }
