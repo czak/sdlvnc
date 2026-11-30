@@ -48,14 +48,13 @@ static void describe_scale(char *buf, size_t n)
         snprintf(buf, n, "%dx exact", dst.w / gw);
         return;
     }
+    /* aspect is kept, so one factor: the limiting side's (the other is rounded to whole pixels) */
     double sx = (double)dst.w / gw, sy = (double)dst.h / gh;
+    double f = sx * gh <= sy * gh && dst.w * gh <= dst.h * gw ? sx : sy;
     const char *note = "";
     if (flt == FILTER_NEAREST)
-        note = sx < 1.0 ? ", below 1x: bilinear" : ", nearest: uneven pixels";
-    if (sx - sy > 0.0005 || sy - sx > 0.0005)
-        snprintf(buf, n, "%.3fx%.3f%s", sx, sy, note);
-    else
-        snprintf(buf, n, "%.3fx%s", sx, note);
+        note = f < 1.0 ? ", below 1x: bilinear" : ", nearest: uneven pixels";
+    snprintf(buf, n, "%.3fx%s", f, note);
 }
 
 static void set_title(void)
@@ -89,10 +88,10 @@ static void layout(int force_log)
     SDL_Rect old = dst;
     if ((long)pw * gh <= (long)ph * gw) {   /* width-limited */
         dst.w = pw;
-        dst.h = (int)((long)gh * pw / gw);
+        dst.h = (int)(((long)gh * pw + gw / 2) / gw);   /* rounded */
     } else {
         dst.h = ph;
-        dst.w = (int)((long)gw * ph / gh);
+        dst.w = (int)(((long)gw * ph + gh / 2) / gh);
     }
     dst.x = (pw - dst.w) / 2; dst.y = (ph - dst.h) / 2;
     if (force_log || dst.w != old.w || dst.h != old.h) {
