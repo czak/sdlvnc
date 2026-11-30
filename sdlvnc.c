@@ -169,6 +169,7 @@ static rfbBool resize(rfbClient *cl)
         win = SDL_CreateWindow(name, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, w, h,
                                SDL_WINDOW_RESIZABLE);
         if (!win) { rfbClientErr("window: %s\n", SDL_GetError()); return FALSE; }
+        SDL_ShowCursor(SDL_DISABLE);   /* only over our window; macOS draws its own */
         ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC);
         if (!ren) { rfbClientErr("renderer: %s\n", SDL_GetError()); return FALSE; }
     } else {
