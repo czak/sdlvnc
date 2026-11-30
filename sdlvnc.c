@@ -70,9 +70,11 @@ static void layout(void)
     if (scale != old || dst.w != oldw) {
         int ww, wh;
         SDL_GetWindowSize(win, &ww, &wh);
-        fprintf(stderr, "sdlvnc: guest %dx%d, window %dx%d, drawable %dx%d, scale %s%d (%s)\n",
+        fprintf(stderr, "sdlvnc: guest %dx%d, window %dx%d, drawable %dx%d, scale %s%d, filter %s",
                 gw, gh, ww, wh, pw, ph, scale ? "" : "fit ", scale ? scale : 100 * dst.w / gw,
-                SDL_GetCurrentVideoDriver());
+                filter_names[flt]);
+        if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp_stops[sharp_i]);
+        fprintf(stderr, " (%s)\n", SDL_GetCurrentVideoDriver());
         set_title();
     }
 }
@@ -293,6 +295,10 @@ static int handle(rfbClient *cl, SDL_Event *e)
         if (k->scancode == SDL_SCANCODE_F && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
             if (e->type == SDL_KEYDOWN && !e->key.repeat) {
                 flt = (flt + 1) % FILTER_COUNT;
+                fprintf(stderr, "sdlvnc: filter %s", filter_names[flt]);
+                if (flt == FILTER_FSR)
+                    fprintf(stderr, ", sharpen -%.2g stops", sharp_stops[sharp_i]);
+                fprintf(stderr, "\n");
                 set_title();
                 dirty = 1;
             }
@@ -301,6 +307,8 @@ static int handle(rfbClient *cl, SDL_Event *e)
         if (k->scancode == SDL_SCANCODE_S && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
             if (e->type == SDL_KEYDOWN && !e->key.repeat) {
                 sharp_i = (sharp_i + 1) % (int)(sizeof sharp_stops / sizeof *sharp_stops);
+                fprintf(stderr, "sdlvnc: fsr sharpen -%.2g stops (0 = strongest)%s\n",
+                        sharp_stops[sharp_i], flt == FILTER_FSR ? "" : " (only used by fsr)");
                 set_title();
                 dirty = 1;
             }
