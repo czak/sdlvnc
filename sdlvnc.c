@@ -39,6 +39,7 @@ static int buttons, px, py, grabbed;
 static int gw, gh;          /* guest framebuffer size */
 static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
 static char name[256] = "sdlvnc";
+static double fit;          /* exact scale factor of the limiting side */
 
 /* "2x exact" or "1.873x" (+ what that means for the current filter) */
 static void describe_scale(char *buf, size_t n)
@@ -48,9 +49,8 @@ static void describe_scale(char *buf, size_t n)
         snprintf(buf, n, "%dx exact", dst.w / gw);
         return;
     }
-    /* aspect is kept, so one factor: the limiting side's (the other is rounded to whole pixels) */
-    double sx = (double)dst.w / gw, sy = (double)dst.h / gh;
-    double f = sx * gh <= sy * gh && dst.w * gh <= dst.h * gw ? sx : sy;
+    /* aspect is kept, so one factor (the other side is rounded to whole pixels) */
+    double f = fit;
     const char *note = "";
     if (flt == FILTER_NEAREST)
         note = f < 1.0 ? ", below 1x: bilinear" : ", nearest: uneven pixels";
@@ -88,9 +88,11 @@ static void layout(int force_log)
     SDL_Rect old = dst;
     if ((long)pw * gh <= (long)ph * gw) {   /* width-limited */
         dst.w = pw;
+        fit = (double)pw / gw;
         dst.h = (int)(((long)gh * pw + gw / 2) / gw);   /* rounded */
     } else {
         dst.h = ph;
+        fit = (double)ph / gh;
         dst.w = (int)(((long)gw * ph + gh / 2) / gh);
     }
     dst.x = (pw - dst.w) / 2; dst.y = (ph - dst.h) / 2;
