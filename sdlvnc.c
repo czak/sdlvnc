@@ -1,23 +1,25 @@
 /*
- * sdlvnc: minimal VNC viewer for QEMU guests on a fractionally scaled Wayland output.
+ * sdlvnc: a small VNC viewer that stays pixel-sharp on Wayland with fractional scaling.
  *
- * GTK3 viewers can't draw at fractional scales, so the guest is always resampled.
- * SDL3 (here via sdl2-compat) with SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY maps the window
- * 1:1 to physical pixels.
+ * Copyright (C) 2026 Łukasz Adamczak
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Structure based on libvncserver's examples/client/SDLvncviewer.c (GPL-2.0-or-later).
  *
- * Keys go as raw PC scancodes (QEMU extended key events): layout-independent, and
- * Super = Cmd, Alt = Option. Ctrl+Alt+G toggles a keyboard grab (inhibits sway's
- * shortcuts so Super/Cmd combos reach the guest). Pointer is absolute; no mouse grab.
+ * GTK3 viewers can't draw at fractional scales, so the remote screen is always resampled
+ * by the compositor. SDL3 (here via sdl2-compat) with SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY
+ * maps the window 1:1 to physical pixels, and sdlvnc does the scaling itself.
  *
- * Based on libvncserver's examples/client/SDLvncviewer.c (GPL-2.0-or-later).
- *
- * The window is resizable. The guest is scaled to fit (aspect kept, centred, black around
- * it) by any factor: a 1920x1080 guest fullscreen on 3840x2160 is an exact 2x. The log
- * and the window title show the scale and whether it is an exact whole number.
+ * The window is resizable. The remote screen is scaled to fit (aspect kept, centred, black
+ * around it) by any factor: 1920x1080 fullscreen on 3840x2160 is an exact 2x. The log and
+ * the window title show the scale and whether it is an exact whole number.
  *
  * Drawn with OpenGL ES 3 (render.c). Ctrl+Alt+F cycles the upscaling filter (nearest,
  * bilinear, bicubic, lanczos3, fsr); Ctrl+Alt+S cycles FSR's sharpening strength.
- * The host cursor is hidden over the window (macOS draws its own).
+ *
+ * Keys go as raw PC scancodes (QEMU extended key events): layout-independent; on a macOS
+ * guest Super = Cmd, Alt = Option. Ctrl+Alt+G toggles a keyboard grab (inhibits the
+ * compositor's shortcuts). Pointer is absolute, no mouse grab; the host cursor is hidden
+ * over the window, the remote side draws its own.
  *
  * Usage: sdlvnc [-f filter] [-s stops] [host] [port]  or  ... host:port
  *        (default 127.0.0.1 5901, filter nearest, sharpen 0.25)
