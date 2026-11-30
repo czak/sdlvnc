@@ -1,0 +1,327 @@
+/*
+ * sdlvnc: minimal VNC viewer for QEMU guests on a fractionally scaled Wayland output.
+ *
+ * GTK3 viewers can't draw at fractional scales, so the guest is always resampled.
+ * SDL3 (here via sdl2-compat) with SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY maps the window
+ * 1:1 to physical pixels.
+ *
+ * Keys go as raw PC scancodes (QEMU extended key events): layout-independent, and
+ * Super = Cmd, Alt = Option. Ctrl+Alt+G toggles a keyboard grab (inhibits sway's
+ * shortcuts so Super/Cmd combos reach the guest). Pointer is absolute; no mouse grab.
+ *
+ * Based on libvncserver's examples/client/SDLvncviewer.c (GPL-2.0-or-later).
+ *
+ * The window is resizable. The guest is drawn at the largest whole multiple that fits
+ * (nearest neighbour, centred, black around it): a 1920x1080 guest fullscreen on 3840x2160
+ * is an exact 2x. Only when the window is smaller than 1x is it shrunk to fit (blurry).
+ * The window title shows the current scale.
+ *
+ * Usage: sdlvnc [host:display]   (default 127.0.0.1:1, i.e. port 5901)
+ */
+#include <SDL.h>
+#include <rfb/rfbclient.h>
+#include <stdlib.h>
+#include <string.h>
+
+static SDL_Window *win;
+static SDL_Renderer *ren;
+static SDL_Texture *tex;
+static int buttons, px, py, grabbed;
+static int gw, gh;          /* guest framebuffer size */
+static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
+static int scale;           /* whole-number scale, 0 = shrunk to fit */
+static char name[256] = "sdlvnc";
+
+static void set_title(void)
+{
+    char t[400], sc[32];
+    if (scale) snprintf(sc, sizeof sc, "%dx", scale);
+    else snprintf(sc, sizeof sc, "fit %.0f%%, blurry", 100.0 * dst.w / gw);
+    snprintf(t, sizeof t, "%s [%s]%s", name, sc, grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
+    SDL_SetWindowTitle(win, t);
+}
+
+/* recompute dst/scale from the current drawable size */
+static void layout(void)
+{
+    int pw, ph;
+    SDL_GetRendererOutputSize(ren, &pw, &ph);
+    int s = pw / gw < ph / gh ? pw / gw : ph / gh;
+    int old = scale, oldw = dst.w;
+    if (s >= 1) {
+        scale = s;
+        dst.w = gw * s; dst.h = gh * s;
+    } else {
+        double f = (double)pw / gw < (double)ph / gh ? (double)pw / gw : (double)ph / gh;
+        scale = 0;
+        dst.w = (int)(gw * f); dst.h = (int)(gh * f);
+    }
+    dst.x = (pw - dst.w) / 2; dst.y = (ph - dst.h) / 2;
+    SDL_SetTextureScaleMode(tex, scale ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
+    if (scale != old || dst.w != oldw) {
+        int ww, wh;
+        SDL_GetWindowSize(win, &ww, &wh);
+        fprintf(stderr, "sdlvnc: guest %dx%d, window %dx%d, drawable %dx%d, scale %s%d (%s)\n",
+                gw, gh, ww, wh, pw, ph, scale ? "" : "fit ", scale ? scale : 100 * dst.w / gw,
+                SDL_GetCurrentVideoDriver());
+        set_title();
+    }
+}
+
+/* SDL scancode -> QEMU "qnum" (PC set 1; 0xE0-prefixed codes as 0x80 | code) */
+static uint32_t qnum(SDL_Scancode s)
+{
+    static const uint8_t letters[26] = {
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c };
+    if (s >= SDL_SCANCODE_A && s <= SDL_SCANCODE_Z) return letters[s - SDL_SCANCODE_A];
+    if (s >= SDL_SCANCODE_1 && s <= SDL_SCANCODE_0) return 0x02 + (s - SDL_SCANCODE_1);
+    if (s >= SDL_SCANCODE_F1 && s <= SDL_SCANCODE_F10) return 0x3b + (s - SDL_SCANCODE_F1);
+    switch (s) {
+    case SDL_SCANCODE_RETURN: return 0x1c;
+    case SDL_SCANCODE_ESCAPE: return 0x01;
+    case SDL_SCANCODE_BACKSPACE: return 0x0e;
+    case SDL_SCANCODE_TAB: return 0x0f;
+    case SDL_SCANCODE_SPACE: return 0x39;
+    case SDL_SCANCODE_MINUS: return 0x0c;
+    case SDL_SCANCODE_EQUALS: return 0x0d;
+    case SDL_SCANCODE_LEFTBRACKET: return 0x1a;
+    case SDL_SCANCODE_RIGHTBRACKET: return 0x1b;
+    case SDL_SCANCODE_BACKSLASH: return 0x2b;
+    case SDL_SCANCODE_NONUSHASH: return 0x2b;
+    case SDL_SCANCODE_SEMICOLON: return 0x27;
+    case SDL_SCANCODE_APOSTROPHE: return 0x28;
+    case SDL_SCANCODE_GRAVE: return 0x29;
+    case SDL_SCANCODE_COMMA: return 0x33;
+    case SDL_SCANCODE_PERIOD: return 0x34;
+    case SDL_SCANCODE_SLASH: return 0x35;
+    case SDL_SCANCODE_NONUSBACKSLASH: return 0x56;
+    case SDL_SCANCODE_CAPSLOCK: return 0x3a;
+    case SDL_SCANCODE_F11: return 0x57;
+    case SDL_SCANCODE_F12: return 0x58;
+    case SDL_SCANCODE_F13: return 0x5d;
+    case SDL_SCANCODE_F14: return 0x5e;
+    case SDL_SCANCODE_F15: return 0x5f;
+    case SDL_SCANCODE_PRINTSCREEN: return 0xb7;
+    case SDL_SCANCODE_SCROLLLOCK: return 0x46;
+    case SDL_SCANCODE_PAUSE: return 0xc6;
+    case SDL_SCANCODE_INSERT: return 0xd2;
+    case SDL_SCANCODE_HOME: return 0xc7;
+    case SDL_SCANCODE_PAGEUP: return 0xc9;
+    case SDL_SCANCODE_DELETE: return 0xd3;
+    case SDL_SCANCODE_END: return 0xcf;
+    case SDL_SCANCODE_PAGEDOWN: return 0xd1;
+    case SDL_SCANCODE_RIGHT: return 0xcd;
+    case SDL_SCANCODE_LEFT: return 0xcb;
+    case SDL_SCANCODE_DOWN: return 0xd0;
+    case SDL_SCANCODE_UP: return 0xc8;
+    case SDL_SCANCODE_NUMLOCKCLEAR: return 0x45;
+    case SDL_SCANCODE_KP_DIVIDE: return 0xb5;
+    case SDL_SCANCODE_KP_MULTIPLY: return 0x37;
+    case SDL_SCANCODE_KP_MINUS: return 0x4a;
+    case SDL_SCANCODE_KP_PLUS: return 0x4e;
+    case SDL_SCANCODE_KP_ENTER: return 0x9c;
+    case SDL_SCANCODE_KP_1: return 0x4f;
+    case SDL_SCANCODE_KP_2: return 0x50;
+    case SDL_SCANCODE_KP_3: return 0x51;
+    case SDL_SCANCODE_KP_4: return 0x4b;
+    case SDL_SCANCODE_KP_5: return 0x4c;
+    case SDL_SCANCODE_KP_6: return 0x4d;
+    case SDL_SCANCODE_KP_7: return 0x47;
+    case SDL_SCANCODE_KP_8: return 0x48;
+    case SDL_SCANCODE_KP_9: return 0x49;
+    case SDL_SCANCODE_KP_0: return 0x52;
+    case SDL_SCANCODE_KP_PERIOD: return 0x53;
+    case SDL_SCANCODE_KP_EQUALS: return 0x59;
+    case SDL_SCANCODE_APPLICATION: return 0xdd;
+    case SDL_SCANCODE_LCTRL: return 0x1d;
+    case SDL_SCANCODE_LSHIFT: return 0x2a;
+    case SDL_SCANCODE_LALT: return 0x38;
+    case SDL_SCANCODE_LGUI: return 0xdb;
+    case SDL_SCANCODE_RCTRL: return 0x9d;
+    case SDL_SCANCODE_RSHIFT: return 0x36;
+    case SDL_SCANCODE_RALT: return 0xb8;
+    case SDL_SCANCODE_RGUI: return 0xdc;
+    case SDL_SCANCODE_MUTE: return 0xa0;
+    case SDL_SCANCODE_VOLUMEDOWN: return 0xae;
+    case SDL_SCANCODE_VOLUMEUP: return 0xb0;
+    default: return 0;
+    }
+}
+
+static rfbBool resize(rfbClient *cl)
+{
+    int w = cl->width, h = cl->height;
+    free(cl->frameBuffer);
+    cl->frameBuffer = malloc((size_t)w * h * 4);
+    if (!cl->frameBuffer) return FALSE;
+
+    /* 32bpp little-endian XRGB = SDL_PIXELFORMAT_ARGB8888 */
+    cl->format.bitsPerPixel = 32;
+    cl->format.depth = 24;
+    cl->format.redShift = 16; cl->format.greenShift = 8; cl->format.blueShift = 0;
+    cl->format.redMax = cl->format.greenMax = cl->format.blueMax = 255;
+    SetFormatAndEncodings(cl);
+
+    gw = w; gh = h;
+    if (cl->desktopName) snprintf(name, sizeof name, "%s", cl->desktopName);
+    if (!win) {
+        win = SDL_CreateWindow(name, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, w, h,
+                               SDL_WINDOW_RESIZABLE);
+        if (!win) { rfbClientErr("window: %s\n", SDL_GetError()); return FALSE; }
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC);
+        if (!ren) { rfbClientErr("renderer: %s\n", SDL_GetError()); return FALSE; }
+    } else {
+        SDL_SetWindowSize(win, w, h);
+    }
+    if (tex) SDL_DestroyTexture(tex);
+    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (!tex) { rfbClientErr("texture: %s\n", SDL_GetError()); return FALSE; }
+
+    scale = -1;   /* force a log line */
+    layout();
+    return TRUE;
+}
+
+static int dirty;
+
+static void update(rfbClient *cl, int x, int y, int w, int h)
+{
+    SDL_Rect r = { x, y, w, h };
+    SDL_UpdateTexture(tex, &r, cl->frameBuffer + ((size_t)y * cl->width + x) * 4, cl->width * 4);
+    dirty = 1;
+}
+
+static void present(void)
+{
+    if (!dirty) return;
+    SDL_RenderClear(ren);
+    SDL_RenderCopy(ren, tex, NULL, &dst);
+    SDL_RenderPresent(ren);
+    dirty = 0;
+}
+
+/* window coordinates -> guest pixels */
+static void pointer(rfbClient *cl, int wx, int wy)
+{
+    int ww, wh, pw, ph;
+    SDL_GetWindowSize(win, &ww, &wh);
+    SDL_GetRendererOutputSize(ren, &pw, &ph);
+    double dx = (double)wx * pw / ww, dy = (double)wy * ph / wh;
+    int x = (int)((dx - dst.x) * gw / dst.w), y = (int)((dy - dst.y) * gh / dst.h);
+    px = x < 0 ? 0 : x >= cl->width ? cl->width - 1 : x;
+    py = y < 0 ? 0 : y >= cl->height ? cl->height - 1 : y;
+    SendPointerEvent(cl, px, py, buttons);
+}
+
+static int button_mask(int b)
+{
+    switch (b) {
+    case SDL_BUTTON_LEFT: return rfbButton1Mask;
+    case SDL_BUTTON_MIDDLE: return rfbButton2Mask;
+    case SDL_BUTTON_RIGHT: return rfbButton3Mask;
+    default: return 0;
+    }
+}
+
+static void wheel(rfbClient *cl, int mask, int n)
+{
+    for (int i = 0; i < n; i++) {
+        SendPointerEvent(cl, px, py, buttons | mask);
+        SendPointerEvent(cl, px, py, buttons);
+    }
+}
+
+static void set_grab(int on)
+{
+    grabbed = on;
+    SDL_SetWindowKeyboardGrab(win, on ? SDL_TRUE : SDL_FALSE);
+    set_title();
+}
+
+/* returns 0 to quit */
+static int handle(rfbClient *cl, SDL_Event *e)
+{
+    switch (e->type) {
+    case SDL_QUIT:
+        return 0;
+    case SDL_WINDOWEVENT:
+        if (e->window.event == SDL_WINDOWEVENT_EXPOSED ||
+            e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+            layout();
+            dirty = 1;
+            present();
+        }
+        break;
+    case SDL_MOUSEMOTION:
+        pointer(cl, e->motion.x, e->motion.y);
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+        if (e->type == SDL_MOUSEBUTTONDOWN) buttons |= button_mask(e->button.button);
+        else buttons &= ~button_mask(e->button.button);
+        pointer(cl, e->button.x, e->button.y);
+        break;
+    case SDL_MOUSEWHEEL: {
+        int y = e->wheel.y, x = e->wheel.x;
+        if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { y = -y; x = -x; }
+        if (y > 0) wheel(cl, rfbButton4Mask, y);
+        if (y < 0) wheel(cl, rfbButton5Mask, -y);
+        if (x > 0) wheel(cl, 0x40, x);   /* button 7: right */
+        if (x < 0) wheel(cl, 0x20, -x);  /* button 6: left */
+        break;
+    }
+    case SDL_KEYDOWN:
+    case SDL_KEYUP: {
+        SDL_Keysym *k = &e->key.keysym;
+        if (k->scancode == SDL_SCANCODE_G && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
+            if (e->type == SDL_KEYDOWN && !e->key.repeat) set_grab(!grabbed);
+            break;
+        }
+        uint32_t code = qnum(k->scancode);
+        if (!code) break;
+        uint32_t sym = (k->sym > 0 && k->sym < 0x100) ? (uint32_t)k->sym : 0;
+        if (!SendExtendedKeyEvent(cl, sym, code, e->type == SDL_KEYDOWN) && sym)
+            SendKeyEvent(cl, sym, e->type == SDL_KEYDOWN);
+        break;
+    }
+    }
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    /* before SDL_Init; an already-set environment variable wins */
+    setenv("SDL_VIDEO_DRIVER", "wayland", 0);
+    setenv("SDL_VIDEODRIVER", "wayland", 0);
+    setenv("SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY", "1", 0);
+
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+    atexit(SDL_Quit);
+
+    char *def[] = { argv[0], "127.0.0.1:1", NULL };
+    if (argc < 2) { argv = def; argc = 2; }
+
+    rfbClient *cl = rfbGetClient(8, 3, 4);
+    cl->MallocFrameBuffer = resize;
+    cl->canHandleNewFBSize = TRUE;
+    cl->GotFrameBufferUpdate = update;
+    if (!rfbInitClient(cl, &argc, argv))
+        return 1;   /* rfbInitClient freed cl */
+
+    SDL_Event e;
+    for (;;) {
+        while (SDL_PollEvent(&e))
+            if (!handle(cl, &e)) goto out;
+        int n = WaitForMessage(cl, 5000);   /* microseconds */
+        if (n < 0) break;
+        if (n > 0 && !HandleRFBServerMessage(cl)) break;
+        present();
+    }
+out:
+    rfbClientCleanup(cl);
+    return 0;
+}
