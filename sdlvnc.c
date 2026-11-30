@@ -16,16 +16,23 @@
  * is an exact 2x. Only when the window is smaller than 1x is it shrunk to fit (blurry).
  * The window title shows the current scale.
  *
+ * Drawn with OpenGL ES 3 (render.c). Ctrl+Alt+F cycles the upscaling filter (nearest,
+ * bilinear, bicubic, lanczos3, fsr); Ctrl+Alt+S cycles FSR's sharpening strength.
+ * The host cursor is hidden over the window (macOS draws its own).
+ *
  * Usage: sdlvnc [host:display]   (default 127.0.0.1:1, i.e. port 5901)
  */
 #include <SDL.h>
 #include <rfb/rfbclient.h>
+#include "render.h"
 #include <stdlib.h>
 #include <string.h>
 
 static SDL_Window *win;
-static SDL_Renderer *ren;
-static SDL_Texture *tex;
+static SDL_GLContext ctx;
+static enum filter flt = FILTER_NEAREST;
+static const float sharp_stops[] = { 0.0f, 0.25f, 0.5f, 1.0f, 2.0f };   /* 0 = strongest */
+static int sharp_i = 1;
 static int buttons, px, py, grabbed;
 static int gw, gh;          /* guest framebuffer size */
 static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
@@ -37,7 +44,10 @@ static void set_title(void)
     char t[400], sc[32];
     if (scale) snprintf(sc, sizeof sc, "%dx", scale);
     else snprintf(sc, sizeof sc, "fit %.0f%%, blurry", 100.0 * dst.w / gw);
-    snprintf(t, sizeof t, "%s [%s]%s", name, sc, grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
+    char fl[64];
+    if (flt == FILTER_FSR) snprintf(fl, sizeof fl, "fsr, sharpen -%.2g stops", sharp_stops[sharp_i]);
+    else snprintf(fl, sizeof fl, "%s", filter_names[flt]);
+    snprintf(t, sizeof t, "%s [%s, %s]%s", name, sc, fl, grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
     SDL_SetWindowTitle(win, t);
 }
 
@@ -45,7 +55,7 @@ static void set_title(void)
 static void layout(void)
 {
     int pw, ph;
-    SDL_GetRendererOutputSize(ren, &pw, &ph);
+    SDL_GL_GetDrawableSize(win, &pw, &ph);
     int s = pw / gw < ph / gh ? pw / gw : ph / gh;
     int old = scale, oldw = dst.w;
     if (s >= 1) {
@@ -57,7 +67,6 @@ static void layout(void)
         dst.w = (int)(gw * f); dst.h = (int)(gh * f);
     }
     dst.x = (pw - dst.w) / 2; dst.y = (ph - dst.h) / 2;
-    SDL_SetTextureScaleMode(tex, scale ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
     if (scale != old || dst.w != oldw) {
         int ww, wh;
         SDL_GetWindowSize(win, &ww, &wh);
@@ -156,10 +165,10 @@ static rfbBool resize(rfbClient *cl)
     cl->frameBuffer = malloc((size_t)w * h * 4);
     if (!cl->frameBuffer) return FALSE;
 
-    /* 32bpp little-endian XRGB = SDL_PIXELFORMAT_ARGB8888 */
+    /* 32bpp little-endian, bytes R G B X: uploads to GL as RGBA */
     cl->format.bitsPerPixel = 32;
     cl->format.depth = 24;
-    cl->format.redShift = 16; cl->format.greenShift = 8; cl->format.blueShift = 0;
+    cl->format.redShift = 0; cl->format.greenShift = 8; cl->format.blueShift = 16;
     cl->format.redMax = cl->format.greenMax = cl->format.blueMax = 255;
     SetFormatAndEncodings(cl);
 
@@ -167,17 +176,17 @@ static rfbBool resize(rfbClient *cl)
     if (cl->desktopName) snprintf(name, sizeof name, "%s", cl->desktopName);
     if (!win) {
         win = SDL_CreateWindow(name, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, w, h,
-                               SDL_WINDOW_RESIZABLE);
+                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL);
         if (!win) { rfbClientErr("window: %s\n", SDL_GetError()); return FALSE; }
         SDL_ShowCursor(SDL_DISABLE);   /* only over our window; macOS draws its own */
-        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC);
-        if (!ren) { rfbClientErr("renderer: %s\n", SDL_GetError()); return FALSE; }
+        ctx = SDL_GL_CreateContext(win);
+        if (!ctx) { rfbClientErr("GL context: %s\n", SDL_GetError()); return FALSE; }
+        SDL_GL_SetSwapInterval(1);
+        if (!render_init()) return FALSE;
     } else {
         SDL_SetWindowSize(win, w, h);
     }
-    if (tex) SDL_DestroyTexture(tex);
-    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
-    if (!tex) { rfbClientErr("texture: %s\n", SDL_GetError()); return FALSE; }
+    render_guest_size(w, h);
 
     scale = -1;   /* force a log line */
     layout();
@@ -188,17 +197,19 @@ static int dirty;
 
 static void update(rfbClient *cl, int x, int y, int w, int h)
 {
-    SDL_Rect r = { x, y, w, h };
-    SDL_UpdateTexture(tex, &r, cl->frameBuffer + ((size_t)y * cl->width + x) * 4, cl->width * 4);
+    render_update(cl->frameBuffer, x, y, w, h);
     dirty = 1;
 }
 
 static void present(void)
 {
     if (!dirty) return;
-    SDL_RenderClear(ren);
-    SDL_RenderCopy(ren, tex, NULL, &dst);
-    SDL_RenderPresent(ren);
+    int pw, ph;
+    SDL_GL_GetDrawableSize(win, &pw, &ph);
+    /* below 1x, nearest would drop pixels: shrink with bilinear instead */
+    enum filter f = (!scale && flt == FILTER_NEAREST) ? FILTER_BILINEAR : flt;
+    render_draw(f, sharp_stops[sharp_i], dst.x, dst.y, dst.w, dst.h, pw, ph);
+    SDL_GL_SwapWindow(win);
     dirty = 0;
 }
 
@@ -207,7 +218,7 @@ static void pointer(rfbClient *cl, int wx, int wy)
 {
     int ww, wh, pw, ph;
     SDL_GetWindowSize(win, &ww, &wh);
-    SDL_GetRendererOutputSize(ren, &pw, &ph);
+    SDL_GL_GetDrawableSize(win, &pw, &ph);
     double dx = (double)wx * pw / ww, dy = (double)wy * ph / wh;
     int x = (int)((dx - dst.x) * gw / dst.w), y = (int)((dy - dst.y) * gh / dst.h);
     px = x < 0 ? 0 : x >= cl->width ? cl->width - 1 : x;
@@ -279,6 +290,22 @@ static int handle(rfbClient *cl, SDL_Event *e)
             if (e->type == SDL_KEYDOWN && !e->key.repeat) set_grab(!grabbed);
             break;
         }
+        if (k->scancode == SDL_SCANCODE_F && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
+            if (e->type == SDL_KEYDOWN && !e->key.repeat) {
+                flt = (flt + 1) % FILTER_COUNT;
+                set_title();
+                dirty = 1;
+            }
+            break;
+        }
+        if (k->scancode == SDL_SCANCODE_S && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
+            if (e->type == SDL_KEYDOWN && !e->key.repeat) {
+                sharp_i = (sharp_i + 1) % (int)(sizeof sharp_stops / sizeof *sharp_stops);
+                set_title();
+                dirty = 1;
+            }
+            break;
+        }
         uint32_t code = qnum(k->scancode);
         if (!code) break;
         uint32_t sym = (k->sym > 0 && k->sym < 0x100) ? (uint32_t)k->sym : 0;
@@ -302,6 +329,9 @@ int main(int argc, char **argv)
         return 1;
     }
     atexit(SDL_Quit);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 
     char *def[] = { argv[0], "127.0.0.1:1", NULL };
     if (argc < 2) { argv = def; argc = 2; }
