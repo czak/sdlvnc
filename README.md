@@ -12,7 +12,7 @@ GTK-based viewers (Remmina, remote-viewer, gvncviewer) can't draw at fractional 
 ## Requirements
 
 - Wayland compositor. Tested on Sway.
-- SDL3 with [sdl2-compat](https://github.com/libsdl-org/sdl2-compat). The code uses the SDL2 API; the 1:1 pixel mapping comes from SDL3's `SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY`.
+- SDL3. The window asks for a buffer at physical pixels (`SDL_WINDOW_HIGH_PIXEL_DENSITY`, via Wayland fractional scaling).
 - libvncclient (from [libvncserver](https://github.com/LibVNC/libvncserver)).
 - OpenGL ES 3.
 
@@ -56,7 +56,7 @@ for_window [app_id="sdlvnc"] floating enable, border normal
 make
 ```
 
-On Arch: `pacman -S sdl2-compat libvncserver`.
+On Arch: `pacman -S sdl3 libvncserver`.
 
 ## Current restrictions
 

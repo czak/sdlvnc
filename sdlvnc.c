@@ -6,8 +6,9 @@
  * Structure based on libvncserver's examples/client/SDLvncviewer.c (GPL-2.0-or-later).
  *
  * GTK3 viewers can't draw at fractional scales, so the remote screen is always resampled
- * by the compositor. SDL3 (here via sdl2-compat) with SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY
- * maps the window 1:1 to physical pixels, and sdlvnc does the scaling itself.
+ * by the compositor. An SDL3 window with SDL_WINDOW_HIGH_PIXEL_DENSITY gets a buffer at
+ * physical pixels (Wayland fractional-scale), and sdlvnc does the scaling itself. The window
+ * opens at guest size / pixel density, so the guest starts at 1x.
  *
  * The window is resizable. The remote screen is scaled to fit (aspect kept, centred, black
  * around it) by any factor: 1920x1080 fullscreen on 3840x2160 is an exact 2x. The log and
@@ -25,7 +26,7 @@
  *        (default 127.0.0.1 5901, filter nearest, sharpen 0.25)
  * The port is a TCP port, always (not a VNC display number).
  */
-#include <SDL.h>
+#include <SDL3/SDL.h>
 #include <rfb/rfbclient.h>
 #include "render.h"
 #include <stdlib.h>
@@ -74,19 +75,19 @@ static void log_state(const char *what)
     int ww, wh, pw, ph;
     char sc[64];
     SDL_GetWindowSize(win, &ww, &wh);
-    SDL_GL_GetDrawableSize(win, &pw, &ph);
+    SDL_GetWindowSizeInPixels(win, &pw, &ph);
     describe_scale(sc, sizeof sc);
     fprintf(stderr, "sdlvnc: %s: guest %dx%d, window %dx%d, drawable %dx%d, image %dx%d, scale %s, filter %s",
             what, gw, gh, ww, wh, pw, ph, dst.w, dst.h, sc, filter_names[flt]);
     if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp);
-    fprintf(stderr, " (%s)\n", SDL_GetCurrentVideoDriver());
+    fprintf(stderr, " (%s, density %g)\n", SDL_GetCurrentVideoDriver(), SDL_GetWindowPixelDensity(win));
 }
 
 /* fit the guest into the drawable, any factor, aspect kept */
 static void layout(int force_log)
 {
     int pw, ph;
-    SDL_GL_GetDrawableSize(win, &pw, &ph);
+    SDL_GetWindowSizeInPixels(win, &pw, &ph);
     SDL_Rect old = dst;
     if ((long)pw * gh <= (long)ph * gw) {   /* width-limited */
         dst.w = pw;
@@ -185,6 +186,14 @@ static uint32_t qnum(SDL_Scancode s)
     }
 }
 
+/* window size (logical units) that shows the guest at 1x: one guest pixel per screen pixel */
+static void size_window_1x(void)
+{
+    float d = SDL_GetWindowPixelDensity(win);
+    if (d <= 0.0f) d = 1.0f;
+    SDL_SetWindowSize(win, (int)(gw / d + 0.5f), (int)(gh / d + 0.5f));
+}
+
 static rfbBool resize(rfbClient *cl)
 {
     int w = cl->width, h = cl->height;
@@ -202,17 +211,15 @@ static rfbBool resize(rfbClient *cl)
     gw = w; gh = h;
     if (cl->desktopName) snprintf(name, sizeof name, "%s", cl->desktopName);
     if (!win) {
-        win = SDL_CreateWindow(name, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, w, h,
-                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL);
+        win = SDL_CreateWindow(name, w, h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY);
         if (!win) { rfbClientErr("window: %s\n", SDL_GetError()); return FALSE; }
-        SDL_ShowCursor(SDL_DISABLE);   /* only over our window; macOS draws its own */
+        SDL_HideCursor();   /* only over our window; macOS draws its own */
         ctx = SDL_GL_CreateContext(win);
         if (!ctx) { rfbClientErr("GL context: %s\n", SDL_GetError()); return FALSE; }
         SDL_GL_SetSwapInterval(1);
         if (!render_init()) return FALSE;
-    } else {
-        SDL_SetWindowSize(win, w, h);
     }
+    size_window_1x();
     render_guest_size(w, h);
 
     layout(1);
@@ -231,7 +238,7 @@ static void present(void)
 {
     if (!dirty) return;
     int pw, ph;
-    SDL_GL_GetDrawableSize(win, &pw, &ph);
+    SDL_GetWindowSizeInPixels(win, &pw, &ph);
     /* below 1x, nearest would drop pixels: shrink with bilinear instead */
     enum filter f = (dst.w < gw && flt == FILTER_NEAREST) ? FILTER_BILINEAR : flt;
     render_draw(f, sharp, dst.x, dst.y, dst.w, dst.h, pw, ph);
@@ -240,11 +247,11 @@ static void present(void)
 }
 
 /* window coordinates -> guest pixels */
-static void pointer(rfbClient *cl, int wx, int wy)
+static void pointer(rfbClient *cl, float wx, float wy)
 {
     int ww, wh, pw, ph;
     SDL_GetWindowSize(win, &ww, &wh);
-    SDL_GL_GetDrawableSize(win, &pw, &ph);
+    SDL_GetWindowSizeInPixels(win, &pw, &ph);
     double dx = (double)wx * pw / ww, dy = (double)wy * ph / wh;
     int x = (int)((dx - dst.x) * gw / dst.w), y = (int)((dy - dst.y) * gh / dst.h);
     px = x < 0 ? 0 : x >= cl->width ? cl->width - 1 : x;
@@ -273,7 +280,7 @@ static void wheel(rfbClient *cl, int mask, int n)
 static void set_grab(int on)
 {
     grabbed = on;
-    SDL_SetWindowKeyboardGrab(win, on ? SDL_TRUE : SDL_FALSE);
+    SDL_SetWindowKeyboardGrab(win, on);
     set_title();
 }
 
@@ -281,27 +288,25 @@ static void set_grab(int on)
 static int handle(rfbClient *cl, SDL_Event *e)
 {
     switch (e->type) {
-    case SDL_QUIT:
+    case SDL_EVENT_QUIT:
         return 0;
-    case SDL_WINDOWEVENT:
-        if (e->window.event == SDL_WINDOWEVENT_EXPOSED ||
-            e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-            layout(0);
-            dirty = 1;
-            present();
-        }
+    case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        layout(0);
+        dirty = 1;
+        present();
         break;
-    case SDL_MOUSEMOTION:
+    case SDL_EVENT_MOUSE_MOTION:
         pointer(cl, e->motion.x, e->motion.y);
         break;
-    case SDL_MOUSEBUTTONDOWN:
-    case SDL_MOUSEBUTTONUP:
-        if (e->type == SDL_MOUSEBUTTONDOWN) buttons |= button_mask(e->button.button);
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) buttons |= button_mask(e->button.button);
         else buttons &= ~button_mask(e->button.button);
         pointer(cl, e->button.x, e->button.y);
         break;
-    case SDL_MOUSEWHEEL: {
-        int y = e->wheel.y, x = e->wheel.x;
+    case SDL_EVENT_MOUSE_WHEEL: {
+        int y = e->wheel.integer_y, x = e->wheel.integer_x;
         if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { y = -y; x = -x; }
         if (y > 0) wheel(cl, rfbButton4Mask, y);
         if (y < 0) wheel(cl, rfbButton5Mask, -y);
@@ -309,15 +314,15 @@ static int handle(rfbClient *cl, SDL_Event *e)
         if (x < 0) wheel(cl, 0x20, -x);  /* button 6: left */
         break;
     }
-    case SDL_KEYDOWN:
-    case SDL_KEYUP: {
-        SDL_Keysym *k = &e->key.keysym;
-        if (k->scancode == SDL_SCANCODE_G && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
-            if (e->type == SDL_KEYDOWN && !e->key.repeat) set_grab(!grabbed);
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: {
+        SDL_KeyboardEvent *k = &e->key;
+        if (k->scancode == SDL_SCANCODE_G && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
+            if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat) set_grab(!grabbed);
             break;
         }
-        if (k->scancode == SDL_SCANCODE_F && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
-            if (e->type == SDL_KEYDOWN && !e->key.repeat) {
+        if (k->scancode == SDL_SCANCODE_F && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
+            if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat) {
                 flt = (flt + 1) % FILTER_COUNT;
                 log_state("filter");
                 set_title();
@@ -325,8 +330,8 @@ static int handle(rfbClient *cl, SDL_Event *e)
             }
             break;
         }
-        if (k->scancode == SDL_SCANCODE_S && (k->mod & KMOD_CTRL) && (k->mod & KMOD_ALT)) {
-            if (e->type == SDL_KEYDOWN && !e->key.repeat) {
+        if (k->scancode == SDL_SCANCODE_S && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
+            if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat) {
                 /* next preset above the current value, wrapping to the strongest */
                 int n = sizeof sharp_stops / sizeof *sharp_stops, i = 0;
                 while (i < n && sharp_stops[i] <= sharp + 1e-4f) i++;
@@ -340,9 +345,9 @@ static int handle(rfbClient *cl, SDL_Event *e)
         }
         uint32_t code = qnum(k->scancode);
         if (!code) break;
-        uint32_t sym = (k->sym > 0 && k->sym < 0x100) ? (uint32_t)k->sym : 0;
-        if (!SendExtendedKeyEvent(cl, sym, code, e->type == SDL_KEYDOWN) && sym)
-            SendKeyEvent(cl, sym, e->type == SDL_KEYDOWN);
+        uint32_t sym = (k->key > 0 && k->key < 0x100) ? k->key : 0;
+        if (!SendExtendedKeyEvent(cl, sym, code, e->type == SDL_EVENT_KEY_DOWN) && sym)
+            SendKeyEvent(cl, sym, e->type == SDL_EVENT_KEY_DOWN);
         break;
     }
     }
@@ -351,12 +356,10 @@ static int handle(rfbClient *cl, SDL_Event *e)
 
 int main(int argc, char **argv)
 {
-    /* before SDL_Init; an already-set environment variable wins */
-    setenv("SDL_VIDEO_DRIVER", "wayland", 0);
-    setenv("SDL_VIDEODRIVER", "wayland", 0);
-    setenv("SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY", "1", 0);
+    /* before SDL_Init; an environment variable of the same name wins */
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland");
 
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
