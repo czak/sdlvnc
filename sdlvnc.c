@@ -20,7 +20,9 @@
  * Keys go as raw PC scancodes (QEMU extended key events): layout-independent; on a macOS
  * guest Super = Cmd, Alt = Option. Ctrl+Alt+G toggles a keyboard grab (inhibits the
  * compositor's shortcuts). Pointer is absolute, no mouse grab; the host cursor is hidden
- * over the window, the remote side draws its own.
+ * over the window. A guest with a hardware cursor (Linux on virtio-vga) has QEMU send the
+ * cursor shape (AlphaCursor, else RichCursor), drawn here at the mouse, scaled like the screen.
+ * Otherwise (macOS on vmware-svga) the guest draws the cursor into its screen.
  *
  * Usage: sdlvnc [-v] [-f filter] [host] [port]  or  ... host:port
  *        (default 127.0.0.1 5901, filter nearest; -v: update/frame/pointer stats each second)
@@ -32,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <getopt.h>
+#include <arpa/inet.h>
 
 static SDL_Window *win;
 static SDL_GLContext ctx;
@@ -251,6 +254,68 @@ static rfbBool resize(rfbClient *cl)
 
 static int dirty;
 
+/* cursor shape from the server (guests with a hardware cursor), drawn here at the mouse */
+static int cur_w, cur_h, cur_hx, cur_hy;   /* cur_w == 0: none */
+static int mouse_in;
+
+/* rgba: premultiplied */
+static void set_cursor(const unsigned char *rgba, int w, int h, int xhot, int yhot, const char *kind)
+{
+    render_cursor_shape(rgba, w, h);
+    if (verbose && (w != cur_w || h != cur_h || xhot != cur_hx || yhot != cur_hy))
+        fprintf(stderr, "sdlvnc: cursor shape %dx%d, hotspot %d,%d (%s)\n", w, h, xhot, yhot, kind);
+    cur_w = w; cur_h = h; cur_hx = xhot; cur_hy = yhot;
+    dirty = 1;
+}
+
+/* RichCursor (libvncclient): colours in our pixel format, 1-bit mask */
+static void cursor_shape(rfbClient *cl, int xhot, int yhot, int w, int h, int bpp)
+{
+    if (w <= 0 || h <= 0 || bpp != 4 || !cl->rcSource || !cl->rcMask) { cur_w = 0; dirty = 1; return; }
+    unsigned char *rgba = malloc((size_t)w * h * 4);
+    if (!rgba) return;
+    for (int i = 0; i < w * h; i++) {   /* rcSource is R G B X */
+        if (cl->rcMask[i]) { memcpy(rgba + i * 4, cl->rcSource + i * 4, 3); rgba[i * 4 + 3] = 255; }
+        else memset(rgba + i * 4, 0, 4);
+    }
+    set_cursor(rgba, w, h, xhot, yhot, "rich, 1-bit mask");
+    free(rgba);
+}
+
+/* QEMU's AlphaCursor pseudo-encoding (-314), not in libvncclient: x,y = hotspot, then a
+ * sub-encoding (QEMU: always raw) and w*h QEMUCursor pixels, uint32 0xAARRGGBB as sent by
+ * an x86 host (little-endian: B G R A), premultiplied as the guest's cursor plane is */
+#define ENCODING_ALPHA_CURSOR (-314)
+
+static rfbBool alpha_cursor(rfbClient *cl, rfbFramebufferUpdateRectHeader *r)
+{
+    if ((int32_t)r->encoding != ENCODING_ALPHA_CURSOR) return FALSE;
+    int w = r->r.w, h = r->r.h;
+    uint32_t sub;
+    if (!ReadFromRFBServer(cl, (char *)&sub, 4)) return FALSE;
+    if (ntohl(sub) != rfbEncodingRaw) {
+        rfbClientErr("alpha cursor: sub-encoding %d not supported\n", (int)ntohl(sub));
+        return FALSE;   /* can't skip it without decoding: the connection is lost */
+    }
+    size_t n = (size_t)w * h * 4;
+    unsigned char *rgba = malloc(n ? n : 1);
+    if (!rgba) return FALSE;
+    if (n && !ReadFromRFBServer(cl, (char *)rgba, n)) { free(rgba); return FALSE; }
+    if (!w || !h) { cur_w = 0; dirty = 1; free(rgba); return TRUE; }
+    for (size_t i = 0; i < n; i += 4) {   /* B G R A -> R G B A */
+        unsigned char b = rgba[i];
+        rgba[i] = rgba[i + 2];
+        rgba[i + 2] = b;
+    }
+    set_cursor(rgba, w, h, r->r.x, r->r.y, "alpha");
+    free(rgba);
+    return TRUE;
+}
+
+static int alpha_cursor_encodings[] = { ENCODING_ALPHA_CURSOR, 0 };
+static rfbClientProtocolExtension alpha_cursor_ext = {
+    .encodings = alpha_cursor_encodings, .handleEncoding = alpha_cursor };
+
 static void update(rfbClient *cl, int x, int y, int w, int h)
 {
     render_update(cl->frameBuffer, x, y, w, h);
@@ -285,6 +350,13 @@ static void present(void)
     else if (dst.w < gw && (flt == FILTER_NEAREST || flt == FILTER_SHARP))
         f = FILTER_BILINEAR;   /* below 1x nearest drops pixels, sharp is upscale-only */
     render_draw(f, dst.x, dst.y, dst.w, dst.h, pw, ph);
+    if (cur_w && mouse_in) {   /* on the guest pixel grid, where the guest would draw it */
+        double sx = (double)dst.w / gw, sy = (double)dst.h / gh;
+        int x0 = (int)(dst.x + (px - cur_hx) * sx + 0.5), x1 = (int)(dst.x + (px - cur_hx + cur_w) * sx + 0.5);
+        int y0 = (int)(dst.y + (py - cur_hy) * sy + 0.5), y1 = (int)(dst.y + (py - cur_hy + cur_h) * sy + 0.5);
+        int exact = dst.w % gw == 0 && dst.h % gh == 0;
+        render_cursor_draw(x0, y0, x1 - x0, y1 - y0, ph, !exact);
+    }
     SDL_GL_SwapWindow(win);
     dirty = 0;
     st.frames++;
@@ -298,8 +370,11 @@ static void pointer(rfbClient *cl, float wx, float wy)
     SDL_GetWindowSizeInPixels(win, &pw, &ph);
     double dx = (double)wx * pw / ww, dy = (double)wy * ph / wh;
     int x = (int)((dx - dst.x) * gw / dst.w), y = (int)((dy - dst.y) * gh / dst.h);
-    px = x < 0 ? 0 : x >= cl->width ? cl->width - 1 : x;
-    py = y < 0 ? 0 : y >= cl->height ? cl->height - 1 : y;
+    x = x < 0 ? 0 : x >= cl->width ? cl->width - 1 : x;
+    y = y < 0 ? 0 : y >= cl->height ? cl->height - 1 : y;
+    if (cur_w && (x != px || y != py || !mouse_in)) dirty = 1;
+    px = x; py = y;
+    mouse_in = 1;
     SendPointerEvent(cl, px, py, buttons);
     st.ptrs++;
     if (!st.ptr_t) st.ptr_t = SDL_GetTicksNS();
@@ -341,6 +416,10 @@ static int handle(rfbClient *cl, SDL_Event *e)
         layout(0);
         dirty = 1;
         present();
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        mouse_in = 0;
+        dirty = 1;
         break;
     case SDL_EVENT_MOUSE_MOTION:
         pointer(cl, e->motion.x, e->motion.y);
@@ -455,6 +534,7 @@ int main(int argc, char **argv)
     if (port <= 0 || port > 65535) { fprintf(stderr, "sdlvnc: bad port\n"); return 1; }
     fprintf(stderr, "sdlvnc: connecting to %s port %d, filter %s\n", host, port, filter_names[flt]);
 
+    rfbClientRegisterExtension(&alpha_cursor_ext);   /* before the encodings are sent */
     rfbClient *cl = rfbGetClient(8, 3, 4);
     free(cl->serverHost);
     cl->serverHost = strdup(host);
@@ -465,6 +545,8 @@ int main(int argc, char **argv)
     cl->canHandleNewFBSize = TRUE;
     cl->GotFrameBufferUpdate = update;
     cl->FinishedFrameBufferUpdate = update_done;
+    cl->GotCursorShape = cursor_shape;
+    cl->appData.useRemoteCursor = TRUE;   /* guests with a hardware cursor: shape comes separately */
     if (!rfbInitClient(cl, &argc, argv))
         return 1;   /* rfbInitClient freed cl */
 

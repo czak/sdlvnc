@@ -10,7 +10,7 @@
 
 const char *filter_names[FILTER_COUNT] = { "nearest", "sharp", "bilinear", "bicubic", "lanczos3", "ewa_lanczos" };
 
-static GLuint prog[FILTER_COUNT], vao, gtex;
+static GLuint prog[FILTER_COUNT], cprog, vao, gtex, ctex;
 static int gw, gh;
 
 static const char *VS =
@@ -123,6 +123,10 @@ static const char *FS_EWA = FS_HEAD
     "    o = vec4(clamp(c, min(min(a, b), min(d, e)), max(max(a, b), max(d, e))), 1.0);\n"
     "}\n";
 
+/* cursor: premultiplied alpha, over the guest image */
+static const char *FS_CURSOR = FS_HEAD
+    "void main() { o = texture(u_tex, v_uv); }\n";
+
 static GLuint compile(GLenum type, const char *src)
 {
     GLuint s = glCreateShader(type);
@@ -175,10 +179,13 @@ int render_init(void)
     prog[FILTER_BICUBIC] = link(FS_BICUBIC);
     prog[FILTER_LANCZOS3] = link(FS_LANCZOS3);
     prog[FILTER_EWA] = link(FS_EWA);
+    cprog = link(FS_CURSOR);
     for (int i = 0; i < FILTER_COUNT; i++)
         if (!prog[i]) return 0;
+    if (!cprog) return 0;
     glGenVertexArrays(1, &vao);
     glGenTextures(1, &gtex);
+    glGenTextures(1, &ctex);
     return 1;
 }
 
@@ -218,4 +225,26 @@ void render_draw(enum filter flt, int dx, int dy, int dw, int dh, int pw, int ph
     glUniform2f(glGetUniformLocation(p, "u_out"), dw, dh);
     glBindVertexArray(vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void render_cursor_shape(const unsigned char *rgba, int w, int h)
+{
+    glBindTexture(GL_TEXTURE_2D, ctex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+}
+
+void render_cursor_draw(int x, int y, int w, int h, int ph, int smooth)
+{
+    glViewport(x, ph - y - h, w, h);
+    glUseProgram(cprog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, ctex);
+    tex_params(smooth ? GL_LINEAR : GL_NEAREST);
+    glUniform1i(glGetUniformLocation(cprog, "u_tex"), 0);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_BLEND);
 }

@@ -40,7 +40,10 @@ The port is always a TCP port, not a VNC display number.
 | Ctrl+Alt+1 | Back to 1x: leave fullscreen, size the window so one remote pixel is one screen pixel |
 | Ctrl+Alt+G | Grab the keyboard, so compositor shortcuts (Super+...) go to the remote side |
 
-The host cursor is hidden over the window; the remote side draws its own.
+The host cursor is hidden over the window. What you see instead depends on the guest:
+
+- With a hardware cursor (e.g. a Linux guest on `-device virtio-vga`), QEMU sends the cursor shape separately, with alpha. sdlvnc draws it at the mouse position, scaled like the screen, at your monitor's refresh rate and with no round trip to the guest.
+- Without one (e.g. macOS on `-device vmware-svga`, which has no macOS driver), the guest draws the cursor into its screen, so it moves only as often as the guest updates the screen. A macOS guest does that about 30 times a second. QEMU's VNC server also polls the screen only every 30 ms.
 
 ### Sway
 
