@@ -6,7 +6,7 @@ GTK-based viewers (Remmina, remote-viewer, gvncviewer) can't draw at fractional 
 
 - One remote pixel is one screen pixel at 1x, whatever your desktop scale is.
 - Resize or fullscreen the window and the remote screen scales to fit. A 1920x1080 remote fullscreen on a 3840x2160 monitor is an exact 2x.
-- Pick the upscaling filter: `nearest`, `bilinear`, `bicubic`, `lanczos3`, or `fsr` (AMD FidelityFX Super Resolution 1: edge-aware upscale plus sharpening).
+- Pick the upscaling filter: `nearest`, `sharp` (sharp bilinear: crisp blocks like `nearest`, but even pixel widths at fractional scales), `bilinear`, `bicubic`, `lanczos3`, or `ewa_lanczos` (mpv's `ewa_lanczossharp` with anti-ringing).
 - The window title and the log show the actual scale, e.g. `2x exact` or `1.177x`, so you can tell whether you're getting clean pixels.
 
 ## Requirements
@@ -24,20 +24,19 @@ Built for QEMU's VNC server (`-vnc`). Keys are sent as raw scancodes using QEMU'
 sdlvnc                        # 127.0.0.1, port 5901
 sdlvnc somehost 5902
 sdlvnc somehost:5902
-sdlvnc -f fsr -s 0.5          # start with FSR, sharpening 0.5
+sdlvnc -f sharp               # start with the sharp bilinear filter
 ```
 
 The port is always a TCP port, not a VNC display number.
 
 | Option | |
 | --- | --- |
-| `-f`, `--filter` | `nearest` (default), `bilinear`, `bicubic`, `lanczos3`, `fsr` |
-| `-s`, `--sharpen` | FSR sharpening in stops, `0` (strongest) to `2`. Default `0.25`. |
+| `-f`, `--filter` | `nearest` (default), `sharp`, `bilinear`, `bicubic`, `lanczos3`, `ewa_lanczos` |
 
 | Key | |
 | --- | --- |
 | Ctrl+Alt+F | Next filter |
-| Ctrl+Alt+S | Next FSR sharpening level |
+| Ctrl+Alt+1 | Back to 1x: leave fullscreen, size the window so one remote pixel is one screen pixel |
 | Ctrl+Alt+G | Grab the keyboard, so compositor shortcuts (Super+...) go to the remote side |
 
 The host cursor is hidden over the window; the remote side draws its own.
@@ -66,4 +65,4 @@ On Arch: `pacman -S sdl3 libvncserver`.
 
 ## License
 
-GPL-2.0-or-later. The FSR shader code is MIT, © AMD, ported from [agyild's mpv shader](https://gist.github.com/agyild/82219c545228d70c5604f865ce0b0ce5).
+GPL-2.0-or-later.

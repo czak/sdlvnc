@@ -14,16 +14,16 @@
  * around it) by any factor: 1920x1080 fullscreen on 3840x2160 is an exact 2x. The log and
  * the window title show the scale and whether it is an exact whole number.
  *
- * Drawn with OpenGL ES 3 (render.c). Ctrl+Alt+F cycles the upscaling filter (nearest,
- * bilinear, bicubic, lanczos3, fsr); Ctrl+Alt+S cycles FSR's sharpening strength.
+ * Drawn with OpenGL ES 3 (render.c). Ctrl+Alt+F cycles the upscaling filter (nearest, sharp,
+ * bilinear, bicubic, lanczos3, ewa_lanczos). Ctrl+Alt+1 sizes the window back to 1x.
  *
  * Keys go as raw PC scancodes (QEMU extended key events): layout-independent; on a macOS
  * guest Super = Cmd, Alt = Option. Ctrl+Alt+G toggles a keyboard grab (inhibits the
  * compositor's shortcuts). Pointer is absolute, no mouse grab; the host cursor is hidden
  * over the window, the remote side draws its own.
  *
- * Usage: sdlvnc [-f filter] [-s stops] [host] [port]  or  ... host:port
- *        (default 127.0.0.1 5901, filter nearest, sharpen 0.25)
+ * Usage: sdlvnc [-f filter] [host] [port]  or  ... host:port
+ *        (default 127.0.0.1 5901, filter nearest)
  * The port is a TCP port, always (not a VNC display number).
  */
 #include <SDL3/SDL.h>
@@ -36,8 +36,6 @@
 static SDL_Window *win;
 static SDL_GLContext ctx;
 static enum filter flt = FILTER_NEAREST;
-static const float sharp_stops[] = { 0.0f, 0.25f, 0.5f, 1.0f, 2.0f };   /* 0 = strongest */
-static float sharp = 0.25f;   /* current FSR sharpening, in stops */
 static int buttons, px, py, grabbed;
 static int gw, gh;          /* guest framebuffer size */
 static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
@@ -55,18 +53,18 @@ static void describe_scale(char *buf, size_t n)
     /* aspect is kept, so one factor (the other side is rounded to whole pixels) */
     double f = fit;
     const char *note = "";
-    if (flt == FILTER_NEAREST)
-        note = f < 1.0 ? ", below 1x: bilinear" : ", nearest: uneven pixels";
+    if (f < 1.0 && (flt == FILTER_NEAREST || flt == FILTER_SHARP))
+        note = ", below 1x: bilinear";
+    else if (flt == FILTER_NEAREST)
+        note = ", nearest: uneven pixels";
     snprintf(buf, n, "%.3fx%s", f, note);
 }
 
 static void set_title(void)
 {
-    char t[512], sc[64], fl[64];
+    char t[512], sc[64];
     describe_scale(sc, sizeof sc);
-    if (flt == FILTER_FSR) snprintf(fl, sizeof fl, "fsr, sharpen -%.2g stops", sharp);
-    else snprintf(fl, sizeof fl, "%s", filter_names[flt]);
-    snprintf(t, sizeof t, "%s [%s, %s]%s", name, sc, fl, grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
+    snprintf(t, sizeof t, "%s [%s, %s]%s", name, sc, filter_names[flt], grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
     SDL_SetWindowTitle(win, t);
 }
 
@@ -79,7 +77,6 @@ static void log_state(const char *what)
     describe_scale(sc, sizeof sc);
     fprintf(stderr, "sdlvnc: %s: guest %dx%d, window %dx%d, drawable %dx%d, image %dx%d, scale %s, filter %s",
             what, gw, gh, ww, wh, pw, ph, dst.w, dst.h, sc, filter_names[flt]);
-    if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp);
     fprintf(stderr, " (%s, density %g)\n", SDL_GetCurrentVideoDriver(), SDL_GetWindowPixelDensity(win));
 }
 
@@ -239,9 +236,12 @@ static void present(void)
     if (!dirty) return;
     int pw, ph;
     SDL_GetWindowSizeInPixels(win, &pw, &ph);
-    /* below 1x, nearest would drop pixels: shrink with bilinear instead */
-    enum filter f = (dst.w < gw && flt == FILTER_NEAREST) ? FILTER_BILINEAR : flt;
-    render_draw(f, sharp, dst.x, dst.y, dst.w, dst.h, pw, ph);
+    enum filter f = flt;
+    if (dst.w == gw && dst.h == gh)
+        f = FILTER_NEAREST;   /* exact 1x: copy (ewa_lanczos is not interpolating, would blur) */
+    else if (dst.w < gw && (flt == FILTER_NEAREST || flt == FILTER_SHARP))
+        f = FILTER_BILINEAR;   /* below 1x nearest drops pixels, sharp is upscale-only */
+    render_draw(f, dst.x, dst.y, dst.w, dst.h, pw, ph);
     SDL_GL_SwapWindow(win);
     dirty = 0;
 }
@@ -317,6 +317,13 @@ static int handle(rfbClient *cl, SDL_Event *e)
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         SDL_KeyboardEvent *k = &e->key;
+        if (k->scancode == SDL_SCANCODE_1 && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
+            if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat) {
+                if (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) SDL_SetWindowFullscreen(win, false);
+                size_window_1x();
+            }
+            break;
+        }
         if (k->scancode == SDL_SCANCODE_G && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
             if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat) set_grab(!grabbed);
             break;
@@ -325,19 +332,6 @@ static int handle(rfbClient *cl, SDL_Event *e)
             if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat) {
                 flt = (flt + 1) % FILTER_COUNT;
                 log_state("filter");
-                set_title();
-                dirty = 1;
-            }
-            break;
-        }
-        if (k->scancode == SDL_SCANCODE_S && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
-            if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat) {
-                /* next preset above the current value, wrapping to the strongest */
-                int n = sizeof sharp_stops / sizeof *sharp_stops, i = 0;
-                while (i < n && sharp_stops[i] <= sharp + 1e-4f) i++;
-                sharp = sharp_stops[i < n ? i : 0];
-                fprintf(stderr, "sdlvnc: fsr sharpen -%.2g stops (0 = strongest)%s\n",
-                        sharp, flt == FILTER_FSR ? "" : " (only used by fsr)");
                 set_title();
                 dirty = 1;
             }
@@ -372,31 +366,23 @@ int main(int argc, char **argv)
     int port = 5901;
     char *hostbuf = NULL;
     static const char usage[] =
-        "usage: sdlvnc [-f filter] [-s stops] [host] [port]\n"
-        "       sdlvnc [-f filter] [-s stops] host:port\n"
+        "usage: sdlvnc [-f filter] [host] [port]\n"
+        "       sdlvnc [-f filter] host:port\n"
         "  host, port   default 127.0.0.1 5901; port is a TCP port\n"
-        "  -f filter    nearest (default), bilinear, bicubic, lanczos3, fsr\n"
-        "  -s stops     fsr sharpening, 0 = strongest .. 2 (default 0.25)\n"
-        "keys: Ctrl+Alt+F filter, Ctrl+Alt+S sharpening, Ctrl+Alt+G keyboard grab\n";
+        "  -f filter    nearest (default), sharp, bilinear, bicubic, lanczos3, ewa_lanczos\n"
+        "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x, Ctrl+Alt+G keyboard grab\n";
     static const struct option longopts[] = {
         { "filter", required_argument, 0, 'f' },
-        { "sharpen", required_argument, 0, 's' },
         { "help", no_argument, 0, 'h' },
         { 0, 0, 0, 0 } };
     int c;
-    while ((c = getopt_long(argc, argv, "f:s:h", longopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "f:h", longopts, NULL)) != -1) {
         switch (c) {
         case 'f': {
             int i = 0;
             while (i < FILTER_COUNT && strcmp(optarg, filter_names[i])) i++;
             if (i == FILTER_COUNT) { fprintf(stderr, "sdlvnc: unknown filter '%s'\n%s", optarg, usage); return 1; }
             flt = i;
-            break;
-        }
-        case 's': {
-            char *end;
-            sharp = strtof(optarg, &end);
-            if (*end || sharp < 0.0f || sharp > 2.0f) { fprintf(stderr, "sdlvnc: -s takes 0 to 2\n"); return 1; }
             break;
         }
         case 'h': fputs(usage, stdout); return 0;
@@ -418,9 +404,7 @@ int main(int argc, char **argv)
     }
     if (argc == 3) port = atoi(argv[2]);
     if (port <= 0 || port > 65535) { fprintf(stderr, "sdlvnc: bad port\n"); return 1; }
-    fprintf(stderr, "sdlvnc: connecting to %s port %d, filter %s", host, port, filter_names[flt]);
-    if (flt == FILTER_FSR) fprintf(stderr, ", sharpen -%.2g stops", sharp);
-    fprintf(stderr, "\n");
+    fprintf(stderr, "sdlvnc: connecting to %s port %d, filter %s\n", host, port, filter_names[flt]);
 
     rfbClient *cl = rfbGetClient(8, 3, 4);
     free(cl->serverHost);
