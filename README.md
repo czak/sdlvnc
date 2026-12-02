@@ -32,6 +32,7 @@ The port is always a TCP port, not a VNC display number.
 | Option | |
 | --- | --- |
 | `-f`, `--filter` | `nearest` (default), `sharp`, `bilinear`, `bicubic`, `lanczos3`, `ewa_lanczos` |
+| `-v`, `--verbose` | Once a second: screen updates from the server, frames drawn, pointer events sent, the longest gap between updates, and the time from a pointer event to the next update |
 
 | Key | |
 | --- | --- |

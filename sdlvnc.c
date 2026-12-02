@@ -22,8 +22,8 @@
  * compositor's shortcuts). Pointer is absolute, no mouse grab; the host cursor is hidden
  * over the window, the remote side draws its own.
  *
- * Usage: sdlvnc [-f filter] [host] [port]  or  ... host:port
- *        (default 127.0.0.1 5901, filter nearest)
+ * Usage: sdlvnc [-v] [-f filter] [host] [port]  or  ... host:port
+ *        (default 127.0.0.1 5901, filter nearest; -v: update/frame/pointer stats each second)
  * The port is a TCP port, always (not a VNC display number).
  */
 #include <SDL3/SDL.h>
@@ -41,6 +41,32 @@ static int gw, gh;          /* guest framebuffer size */
 static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
 static char name[256] = "sdlvnc";
 static double fit;          /* exact scale factor of the limiting side */
+
+/* -v: once a second, what the server sends and how fast we answer */
+static int verbose;
+static struct {
+    Uint64 t0;              /* start of this second */
+    int ups, rects, frames, ptrs;
+    double mpx;             /* megapixels updated */
+    Uint64 last_up, gap_max;
+    Uint64 ptr_t;           /* first pointer event not yet followed by an update */
+    Uint64 lat_sum, lat_max; int lat_n;
+} st;
+
+static void stats_tick(void)
+{
+    Uint64 now = SDL_GetTicksNS();
+    if (!st.t0) st.t0 = now;
+    if (now - st.t0 < SDL_NS_PER_SECOND) return;
+    if (verbose && (st.ups || st.ptrs))
+        fprintf(stderr, "sdlvnc: %3d updates/s, %4d rects, %6.2f Mpx, %3d frames/s, %4d pointer/s,"
+                " max gap %3.0f ms, pointer->update avg %3.0f max %3.0f ms\n",
+                st.ups, st.rects, st.mpx, st.frames, st.ptrs, st.gap_max / 1e6,
+                st.lat_n ? st.lat_sum / 1e6 / st.lat_n : 0.0, st.lat_max / 1e6);
+    Uint64 last_up = st.last_up, ptr_t = st.ptr_t;
+    memset(&st, 0, sizeof st);
+    st.t0 = now; st.last_up = last_up; st.ptr_t = ptr_t;
+}
 
 /* "2x exact" or "1.873x" (+ what that means for the current filter) */
 static void describe_scale(char *buf, size_t n)
@@ -229,6 +255,23 @@ static void update(rfbClient *cl, int x, int y, int w, int h)
 {
     render_update(cl->frameBuffer, x, y, w, h);
     dirty = 1;
+    st.rects++;
+    st.mpx += (double)w * h / 1e6;
+}
+
+static void update_done(rfbClient *cl)
+{
+    (void)cl;
+    Uint64 now = SDL_GetTicksNS();
+    st.ups++;
+    if (st.last_up && now - st.last_up > st.gap_max) st.gap_max = now - st.last_up;
+    st.last_up = now;
+    if (st.ptr_t) {
+        Uint64 l = now - st.ptr_t;
+        st.lat_sum += l; st.lat_n++;
+        if (l > st.lat_max) st.lat_max = l;
+        st.ptr_t = 0;
+    }
 }
 
 static void present(void)
@@ -244,6 +287,7 @@ static void present(void)
     render_draw(f, dst.x, dst.y, dst.w, dst.h, pw, ph);
     SDL_GL_SwapWindow(win);
     dirty = 0;
+    st.frames++;
 }
 
 /* window coordinates -> guest pixels */
@@ -257,6 +301,8 @@ static void pointer(rfbClient *cl, float wx, float wy)
     px = x < 0 ? 0 : x >= cl->width ? cl->width - 1 : x;
     py = y < 0 ? 0 : y >= cl->height ? cl->height - 1 : y;
     SendPointerEvent(cl, px, py, buttons);
+    st.ptrs++;
+    if (!st.ptr_t) st.ptr_t = SDL_GetTicksNS();
 }
 
 static int button_mask(int b)
@@ -366,17 +412,19 @@ int main(int argc, char **argv)
     int port = 5901;
     char *hostbuf = NULL;
     static const char usage[] =
-        "usage: sdlvnc [-f filter] [host] [port]\n"
-        "       sdlvnc [-f filter] host:port\n"
+        "usage: sdlvnc [-v] [-f filter] [host] [port]\n"
+        "       sdlvnc [-v] [-f filter] host:port\n"
         "  host, port   default 127.0.0.1 5901; port is a TCP port\n"
         "  -f filter    nearest (default), sharp, bilinear, bicubic, lanczos3, ewa_lanczos\n"
+        "  -v           print update/frame/pointer stats once a second\n"
         "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x, Ctrl+Alt+G keyboard grab\n";
     static const struct option longopts[] = {
         { "filter", required_argument, 0, 'f' },
         { "help", no_argument, 0, 'h' },
+        { "verbose", no_argument, 0, 'v' },
         { 0, 0, 0, 0 } };
     int c;
-    while ((c = getopt_long(argc, argv, "f:h", longopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "f:hv", longopts, NULL)) != -1) {
         switch (c) {
         case 'f': {
             int i = 0;
@@ -386,6 +434,7 @@ int main(int argc, char **argv)
             break;
         }
         case 'h': fputs(usage, stdout); return 0;
+        case 'v': verbose = 1; break;
         default: fputs(usage, stderr); return 1;
         }
     }
@@ -415,6 +464,7 @@ int main(int argc, char **argv)
     cl->MallocFrameBuffer = resize;
     cl->canHandleNewFBSize = TRUE;
     cl->GotFrameBufferUpdate = update;
+    cl->FinishedFrameBufferUpdate = update_done;
     if (!rfbInitClient(cl, &argc, argv))
         return 1;   /* rfbInitClient freed cl */
 
@@ -426,6 +476,7 @@ int main(int argc, char **argv)
         if (n < 0) break;
         if (n > 0 && !HandleRFBServerMessage(cl)) break;
         present();
+        stats_tick();
     }
 out:
     rfbClientCleanup(cl);
