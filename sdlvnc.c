@@ -490,20 +490,24 @@ int main(int argc, char **argv)
     const char *host = "127.0.0.1";
     int port = 5901;
     char *hostbuf = NULL;
+    const char *encodings = NULL;
     static const char usage[] =
-        "usage: sdlvnc [-v] [-f filter] [host] [port]\n"
-        "       sdlvnc [-v] [-f filter] host:port\n"
+        "usage: sdlvnc [-v] [-f filter] [-e encodings] [host] [port]\n"
+        "       sdlvnc [-v] [-f filter] [-e encodings] host:port\n"
         "  host, port   default 127.0.0.1 5901; port is a TCP port\n"
         "  -f filter    nearest (default), sharp, bilinear, bicubic, lanczos3, ewa_lanczos\n"
+        "  -e encodings libvncclient encodings, e.g. raw or \"tight zrle raw\";\n"
+        "               default raw on 127.0.0.1/localhost/::1, libvncclient's (tight first) elsewhere\n"
         "  -v           print update/frame/pointer stats once a second\n"
         "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x, Ctrl+Alt+G keyboard grab\n";
     static const struct option longopts[] = {
+        { "encodings", required_argument, 0, 'e' },
         { "filter", required_argument, 0, 'f' },
         { "help", no_argument, 0, 'h' },
         { "verbose", no_argument, 0, 'v' },
         { 0, 0, 0, 0 } };
     int c;
-    while ((c = getopt_long(argc, argv, "f:hv", longopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "e:f:hv", longopts, NULL)) != -1) {
         switch (c) {
         case 'f': {
             int i = 0;
@@ -512,6 +516,7 @@ int main(int argc, char **argv)
             flt = i;
             break;
         }
+        case 'e': encodings = optarg; break;
         case 'h': fputs(usage, stdout); return 0;
         case 'v': verbose = 1; break;
         default: fputs(usage, stderr); return 1;
@@ -547,6 +552,11 @@ int main(int argc, char **argv)
     cl->FinishedFrameBufferUpdate = update_done;
     cl->GotCursorShape = cursor_shape;
     cl->appData.useRemoteCursor = TRUE;   /* guests with a hardware cursor: shape comes separately */
+    /* On loopback, compression only costs: a 4K Reims guest dragging a window got ~16 updates/s
+     * with tight and ~29 with raw (QEMU compresses on its side). */
+    if (!encodings && (!strcmp(cl->serverHost, "127.0.0.1") || !strcmp(cl->serverHost, "localhost") || !strcmp(cl->serverHost, "::1")))
+        encodings = "raw";
+    if (encodings) cl->appData.encodingsString = encodings;
     if (!rfbInitClient(cl, &argc, argv))
         return 1;   /* rfbInitClient freed cl */
 

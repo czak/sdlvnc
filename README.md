@@ -32,6 +32,7 @@ The port is always a TCP port, not a VNC display number.
 | Option | |
 | --- | --- |
 | `-f`, `--filter` | `nearest` (default), `sharp`, `bilinear`, `bicubic`, `lanczos3`, `ewa_lanczos` |
+| `-e`, `--encodings` | VNC encodings to ask for, a libvncclient list such as `raw` or `"tight zrle raw"`. Default: `raw` for `127.0.0.1`, `localhost` and `::1` (compression only costs on loopback: a 4K guest dragging a window went from ~16 to ~29 updates/s), libvncclient's own list (tight first) for other hosts |
 | `-v`, `--verbose` | Once a second: screen updates from the server, frames drawn, pointer events sent, the longest gap between updates, and the time from a pointer event to the next update |
 
 | Key | |
