@@ -25,6 +25,7 @@ sdlvnc                        # 127.0.0.1, port 5901
 sdlvnc somehost 5902
 sdlvnc somehost:5902
 sdlvnc -f sharp               # start with the sharp bilinear filter
+sdlvnc -n                     # watch only, send no input
 ```
 
 The port is always a TCP port, not a VNC display number.
@@ -33,6 +34,7 @@ The port is always a TCP port, not a VNC display number.
 | --- | --- |
 | `-f`, `--filter` | `nearest` (default), `sharp`, `bilinear`, `bicubic`, `lanczos3`, `ewa_lanczos` |
 | `-e`, `--encodings` | VNC encodings to ask for, a libvncclient list such as `raw` or `"tight zrle raw"`. Default: `raw` for `127.0.0.1`, `localhost` and `::1` (compression only costs on loopback: a 4K guest dragging a window went from ~16 to ~29 updates/s), libvncclient's own list (tight first) for other hosts |
+| `-n`, `--view-only` | Show the screen, send nothing: no keys, no mouse. For watching something else drive the VM. The title says `[view only]`, Ctrl+Alt+F and Ctrl+Alt+1 still work, Ctrl+Alt+G doesn't |
 | `-v`, `--verbose` | Once a second: screen updates from the server, frames drawn, pointer events sent, the longest gap between updates, and the time from a pointer event to the next update |
 
 | Key | |
@@ -44,6 +46,7 @@ The port is always a TCP port, not a VNC display number.
 The host cursor is hidden over the window. What you see instead depends on the guest:
 
 - With a hardware cursor (e.g. a Linux guest on `-device virtio-vga`), QEMU sends the cursor shape separately, with alpha. sdlvnc draws it at the mouse position, scaled like the screen, at your monitor's refresh rate and with no round trip to the guest.
+- In view-only mode the host cursor stays visible, and a cursor shape from the server is drawn only where the server says the remote cursor is. QEMU never says, so a hardware cursor isn't shown at all in view-only mode. A cursor the guest draws into its screen is.
 - Without one (e.g. macOS on `-device vmware-svga`, which has no macOS driver), the guest draws the cursor into its screen, so it moves only as often as the guest updates the screen. A macOS guest does that about 30 times a second. QEMU's VNC server also polls the screen only every 30 ms.
 
 ### Sway
@@ -53,6 +56,8 @@ Open it floating with a title bar:
 ```
 for_window [app_id="sdlvnc"] floating enable, border normal
 ```
+
+sdlvnc always connects as a shared client. With QEMU's default (`-vnc ...,share=allow-exclusive`) other clients stay connected, unless one of them asks for exclusive access, which disconnects the rest.
 
 ## How to build
 

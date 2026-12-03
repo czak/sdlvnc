@@ -24,7 +24,12 @@
  * cursor shape (AlphaCursor, else RichCursor), drawn here at the mouse, scaled like the screen.
  * Otherwise (macOS on vmware-svga) the guest draws the cursor into its screen.
  *
- * Usage: sdlvnc [-v] [-f filter] [host] [port]  or  ... host:port
+ * -n (view only) sends no input at all, only watches; connects shared, like every connection.
+ * The host cursor stays visible, and a guest cursor shape is drawn where the server says the
+ * guest's cursor is (PointerPos), never at the mouse. QEMU doesn't send that position, so a
+ * hardware cursor (virtio-vga) isn't shown; a cursor the guest draws into its screen is.
+ *
+ * Usage: sdlvnc [-v] [-n] [-f filter] [host] [port]  or  ... host:port
  *        (default 127.0.0.1 5901, filter nearest; -v: update/frame/pointer stats each second)
  * The port is a TCP port, always (not a VNC display number).
  */
@@ -40,6 +45,7 @@ static SDL_Window *win;
 static SDL_GLContext ctx;
 static enum filter flt = FILTER_NEAREST;
 static int buttons, px, py, grabbed;
+static int view_only;        /* -n: send no input */
 static int gw, gh;          /* guest framebuffer size */
 static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
 static char name[256] = "sdlvnc";
@@ -93,7 +99,8 @@ static void set_title(void)
 {
     char t[512], sc[64];
     describe_scale(sc, sizeof sc);
-    snprintf(t, sizeof t, "%s [%s, %s]%s", name, sc, filter_names[flt], grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
+    snprintf(t, sizeof t, "%s [%s, %s]%s%s", name, sc, filter_names[flt], view_only ? " [view only]" : "",
+             grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
     SDL_SetWindowTitle(win, t);
 }
 
@@ -239,7 +246,7 @@ static rfbBool resize(rfbClient *cl)
     if (!win) {
         win = SDL_CreateWindow(name, w, h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY);
         if (!win) { rfbClientErr("window: %s\n", SDL_GetError()); return FALSE; }
-        SDL_HideCursor();   /* only over our window; macOS draws its own */
+        if (!view_only) SDL_HideCursor();   /* only over our window; macOS draws its own */
         ctx = SDL_GL_CreateContext(win);
         if (!ctx) { rfbClientErr("GL context: %s\n", SDL_GetError()); return FALSE; }
         SDL_GL_SetSwapInterval(1);
@@ -257,6 +264,16 @@ static int dirty;
 /* cursor shape from the server (guests with a hardware cursor), drawn here at the mouse */
 static int cur_w, cur_h, cur_hx, cur_hy;   /* cur_w == 0: none */
 static int mouse_in;
+static int gcx, gcy, gc_known;   /* -n: the guest's cursor position, if the server sends it */
+
+/* PointerPos pseudo-encoding (asked for with useRemoteCursor; QEMU never sends it) */
+static rfbBool cursor_pos(rfbClient *cl, int x, int y)
+{
+    (void)cl;
+    if (view_only && cur_w && (x != gcx || y != gcy || !gc_known)) dirty = 1;
+    gcx = x; gcy = y; gc_known = 1;
+    return TRUE;
+}
 
 /* rgba: premultiplied */
 static void set_cursor(const unsigned char *rgba, int w, int h, int xhot, int yhot, const char *kind)
@@ -350,10 +367,11 @@ static void present(void)
     else if (dst.w < gw && (flt == FILTER_NEAREST || flt == FILTER_SHARP))
         f = FILTER_BILINEAR;   /* below 1x nearest drops pixels, sharp is upscale-only */
     render_draw(f, dst.x, dst.y, dst.w, dst.h, pw, ph);
-    if (cur_w && mouse_in) {   /* on the guest pixel grid, where the guest would draw it */
+    int cx = view_only ? gcx : px, cy = view_only ? gcy : py;
+    if (cur_w && (view_only ? gc_known : mouse_in)) {   /* on the guest pixel grid, where the guest would draw it */
         double sx = (double)dst.w / gw, sy = (double)dst.h / gh;
-        int x0 = (int)(dst.x + (px - cur_hx) * sx + 0.5), x1 = (int)(dst.x + (px - cur_hx + cur_w) * sx + 0.5);
-        int y0 = (int)(dst.y + (py - cur_hy) * sy + 0.5), y1 = (int)(dst.y + (py - cur_hy + cur_h) * sy + 0.5);
+        int x0 = (int)(dst.x + (cx - cur_hx) * sx + 0.5), x1 = (int)(dst.x + (cx - cur_hx + cur_w) * sx + 0.5);
+        int y0 = (int)(dst.y + (cy - cur_hy) * sy + 0.5), y1 = (int)(dst.y + (cy - cur_hy + cur_h) * sy + 0.5);
         int exact = dst.w % gw == 0 && dst.h % gh == 0;
         render_cursor_draw(x0, y0, x1 - x0, y1 - y0, ph, !exact);
     }
@@ -422,15 +440,18 @@ static int handle(rfbClient *cl, SDL_Event *e)
         dirty = 1;
         break;
     case SDL_EVENT_MOUSE_MOTION:
+        if (view_only) break;
         pointer(cl, e->motion.x, e->motion.y);
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (view_only) break;
         if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) buttons |= button_mask(e->button.button);
         else buttons &= ~button_mask(e->button.button);
         pointer(cl, e->button.x, e->button.y);
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
+        if (view_only) break;
         int y = e->wheel.integer_y, x = e->wheel.integer_x;
         if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { y = -y; x = -x; }
         if (y > 0) wheel(cl, rfbButton4Mask, y);
@@ -450,7 +471,7 @@ static int handle(rfbClient *cl, SDL_Event *e)
             break;
         }
         if (k->scancode == SDL_SCANCODE_G && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
-            if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat) set_grab(!grabbed);
+            if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat && !view_only) set_grab(!grabbed);
             break;
         }
         if (k->scancode == SDL_SCANCODE_F && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
@@ -462,6 +483,7 @@ static int handle(rfbClient *cl, SDL_Event *e)
             }
             break;
         }
+        if (view_only) break;
         uint32_t code = qnum(k->scancode);
         if (!code) break;
         uint32_t sym = (k->key > 0 && k->key < 0x100) ? k->key : 0;
@@ -492,22 +514,24 @@ int main(int argc, char **argv)
     char *hostbuf = NULL;
     const char *encodings = NULL;
     static const char usage[] =
-        "usage: sdlvnc [-v] [-f filter] [-e encodings] [host] [port]\n"
-        "       sdlvnc [-v] [-f filter] [-e encodings] host:port\n"
+        "usage: sdlvnc [-v] [-n] [-f filter] [-e encodings] [host] [port]\n"
+        "       sdlvnc [-v] [-n] [-f filter] [-e encodings] host:port\n"
         "  host, port   default 127.0.0.1 5901; port is a TCP port\n"
         "  -f filter    nearest (default), sharp, bilinear, bicubic, lanczos3, ewa_lanczos\n"
         "  -e encodings libvncclient encodings, e.g. raw or \"tight zrle raw\";\n"
         "               default raw on 127.0.0.1/localhost/::1, libvncclient's (tight first) elsewhere\n"
+        "  -n           view only: send no keyboard or mouse input\n"
         "  -v           print update/frame/pointer stats once a second\n"
-        "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x, Ctrl+Alt+G keyboard grab\n";
+        "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x, Ctrl+Alt+G keyboard grab (not with -n)\n";
     static const struct option longopts[] = {
         { "encodings", required_argument, 0, 'e' },
         { "filter", required_argument, 0, 'f' },
         { "help", no_argument, 0, 'h' },
         { "verbose", no_argument, 0, 'v' },
+        { "view-only", no_argument, 0, 'n' },
         { 0, 0, 0, 0 } };
     int c;
-    while ((c = getopt_long(argc, argv, "e:f:hv", longopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "e:f:hnv", longopts, NULL)) != -1) {
         switch (c) {
         case 'f': {
             int i = 0;
@@ -518,6 +542,7 @@ int main(int argc, char **argv)
         }
         case 'e': encodings = optarg; break;
         case 'h': fputs(usage, stdout); return 0;
+        case 'n': view_only = 1; break;
         case 'v': verbose = 1; break;
         default: fputs(usage, stderr); return 1;
         }
@@ -537,7 +562,8 @@ int main(int argc, char **argv)
     }
     if (argc == 3) port = atoi(argv[2]);
     if (port <= 0 || port > 65535) { fprintf(stderr, "sdlvnc: bad port\n"); return 1; }
-    fprintf(stderr, "sdlvnc: connecting to %s port %d, filter %s\n", host, port, filter_names[flt]);
+    fprintf(stderr, "sdlvnc: connecting to %s port %d, filter %s%s\n", host, port, filter_names[flt],
+            view_only ? ", view only" : "");
 
     rfbClientRegisterExtension(&alpha_cursor_ext);   /* before the encodings are sent */
     rfbClient *cl = rfbGetClient(8, 3, 4);
@@ -551,6 +577,9 @@ int main(int argc, char **argv)
     cl->GotFrameBufferUpdate = update;
     cl->FinishedFrameBufferUpdate = update_done;
     cl->GotCursorShape = cursor_shape;
+    cl->HandleCursorPos = cursor_pos;
+    /* shared: QEMU (share=allow-exclusive, its default) then keeps the other clients connected */
+    cl->appData.shareDesktop = TRUE;
     cl->appData.useRemoteCursor = TRUE;   /* guests with a hardware cursor: shape comes separately */
     /* On loopback, compression only costs: a 4K Reims guest dragging a window got ~16 updates/s
      * with tight and ~29 with raw (QEMU compresses on its side). */
