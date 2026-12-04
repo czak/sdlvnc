@@ -34,14 +34,14 @@ The port is always a TCP port, not a VNC display number.
 | --- | --- |
 | `-f`, `--filter` | `nearest` (default), `sharp`, `bilinear`, `bicubic`, `lanczos3`, `ewa_lanczos` |
 | `-e`, `--encodings` | VNC encodings to ask for, a libvncclient list such as `raw` or `"tight zrle raw"`. Default: `raw` for `127.0.0.1`, `localhost` and `::1` (compression only costs on loopback: a 4K guest dragging a window went from ~16 to ~29 updates/s), libvncclient's own list (tight first) for other hosts |
-| `-n`, `--view-only` | Show the screen, send nothing: no keys, no mouse. For watching something else drive the VM. The title says `[view only]`, Ctrl+Alt+F and Ctrl+Alt+1 still work, Ctrl+Alt+G doesn't |
+| `-n`, `--view-only` | Show the screen, send nothing: no keys, no mouse. For watching something else drive the VM. The title says `[view only]`, Ctrl+Alt+F and Ctrl+Alt+1 still work, the keyboard is never grabbed |
 | `-v`, `--verbose` | Once a second: screen updates from the server, frames drawn, pointer events sent, the longest gap between updates, and the time from a pointer event to the next update |
 
 | Key | |
 | --- | --- |
 | Ctrl+Alt+F | Next filter |
 | Ctrl+Alt+1 | Back to 1x: leave fullscreen, size the window so one remote pixel is one screen pixel |
-| Ctrl+Alt+G | Grab the keyboard, so compositor shortcuts (Super+...) go to the remote side |
+| Ctrl+Alt+Super | Release the keyboard grab. The window grabs the keyboard whenever it gains focus, so compositor shortcuts (Super+...) go to the remote side; after this they go to the compositor until the window is focused again |
 
 The host cursor is hidden over the window. What you see instead depends on the guest:
 

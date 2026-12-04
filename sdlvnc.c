@@ -17,12 +17,14 @@
  * Drawn with OpenGL ES 3 (render.c). Ctrl+Alt+F cycles the upscaling filter (nearest, sharp,
  * bilinear, bicubic, lanczos3, ewa_lanczos). Ctrl+Alt+1 sizes the window back to 1x.
  *
- * Keys go as raw PC scancodes (QEMU extended key events): layout-independent; on a macOS
- * guest Super = Cmd, Alt = Option. Ctrl+Alt+G toggles a keyboard grab (inhibits the
- * compositor's shortcuts). Pointer is absolute, no mouse grab; the host cursor is hidden
+ * Keys go as raw PC scancodes (QEMU extended key events): layout-independent; on a macOS guest
+ * Super = Cmd, Alt = Option. The keyboard is grabbed (the compositor's shortcuts inhibited, so
+ * Super+... reaches the guest) whenever the window gains the keyboard; Ctrl+Alt+Super gives
+ * the compositor its keys back until the window next gains it (a click elsewhere and back, or
+ * the compositor's focus keys). Pointer is absolute, no mouse grab; the host cursor is hidden
  * over the window. A guest with a hardware cursor (Linux on virtio-vga) has QEMU send the
- * cursor shape (AlphaCursor, else RichCursor), drawn here at the mouse, scaled like the screen.
- * Otherwise (macOS on vmware-svga) the guest draws the cursor into its screen.
+ * cursor shape (AlphaCursor, else RichCursor), drawn here at the mouse, scaled like the
+ * screen. Otherwise (macOS on vmware-svga) the guest draws the cursor into its screen.
  *
  * -n (view only) sends no input at all, only watches; connects shared, like every connection.
  * The host cursor stays visible, and a guest cursor shape is drawn where the server says the
@@ -100,7 +102,7 @@ static void set_title(void)
     char t[512], sc[64];
     describe_scale(sc, sizeof sc);
     snprintf(t, sizeof t, "%s [%s, %s]%s%s", name, sc, filter_names[flt], view_only ? " [view only]" : "",
-             grabbed ? " [keyboard grabbed: Ctrl+Alt+G]" : "");
+             grabbed ? " [Ctrl+Alt+Super releases the keyboard]" : "");
     SDL_SetWindowTitle(win, t);
 }
 
@@ -423,6 +425,23 @@ static void set_grab(int on)
     set_title();
 }
 
+/* The release chord: Ctrl, Alt and Super all down (Shift either way). */
+static int release_chord(SDL_Keymod mod)
+{
+    return (mod & SDL_KMOD_CTRL) && (mod & SDL_KMOD_ALT) && (mod & SDL_KMOD_GUI);
+}
+
+/* Tell the guest every modifier is up, so none stays held once the compositor has the keys. */
+static void release_modifiers(rfbClient *cl)
+{
+    static const SDL_Scancode mods[] = {
+        SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL, SDL_SCANCODE_LALT, SDL_SCANCODE_RALT,
+        SDL_SCANCODE_LGUI, SDL_SCANCODE_RGUI, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT,
+    };
+    for (size_t i = 0; i < sizeof mods / sizeof *mods; i++)
+        SendExtendedKeyEvent(cl, 0, qnum(mods[i]), FALSE);
+}
+
 /* returns 0 to quit */
 static int handle(rfbClient *cl, SDL_Event *e)
 {
@@ -434,6 +453,12 @@ static int handle(rfbClient *cl, SDL_Event *e)
         layout(0);
         dirty = 1;
         present();
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        if (!view_only && !grabbed) set_grab(1);
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        if (grabbed) set_grab(0);   /* gained again on the next focus */
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         mouse_in = 0;
@@ -470,8 +495,9 @@ static int handle(rfbClient *cl, SDL_Event *e)
             }
             break;
         }
-        if (k->scancode == SDL_SCANCODE_G && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
-            if (e->type == SDL_EVENT_KEY_DOWN && !k->repeat && !view_only) set_grab(!grabbed);
+        if (grabbed && e->type == SDL_EVENT_KEY_DOWN && release_chord(k->mod)) {
+            release_modifiers(cl);
+            set_grab(0);
             break;
         }
         if (k->scancode == SDL_SCANCODE_F && (k->mod & SDL_KMOD_CTRL) && (k->mod & SDL_KMOD_ALT)) {
@@ -522,7 +548,7 @@ int main(int argc, char **argv)
         "               default raw on 127.0.0.1/localhost/::1, libvncclient's (tight first) elsewhere\n"
         "  -n           view only: send no keyboard or mouse input\n"
         "  -v           print update/frame/pointer stats once a second\n"
-        "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x, Ctrl+Alt+G keyboard grab (not with -n)\n";
+        "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x, Ctrl+Alt+Super releases the keyboard grab\n";
     static const struct option longopts[] = {
         { "encodings", required_argument, 0, 'e' },
         { "filter", required_argument, 0, 'f' },
