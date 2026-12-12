@@ -41,7 +41,8 @@ The port is always a TCP port, not a VNC display number.
 | --- | --- |
 | Ctrl+Alt+F | Next filter |
 | Ctrl+Alt+1 | Back to 1x: leave fullscreen, size the window so one remote pixel is one screen pixel |
-| Ctrl+Alt+Super | Release the keyboard grab. The window grabs the keyboard whenever it gains focus, so compositor shortcuts (Super+...) go to the remote side; after this they go to the compositor until the window is focused again |
+| Click in the window | Grab the keyboard, so compositor shortcuts (Super+...) go to the remote side. The click goes to the remote side too. Focus alone doesn't grab: with focus-follows-mouse, or to move the window with Super+drag, nothing is taken from the compositor until you click |
+| Ctrl+Alt+Super | Release the keyboard grab. Compositor shortcuts go to the compositor again until the next click; losing focus releases it as well |
 
 The host cursor is hidden over the window. What you see instead depends on the guest:
 

@@ -18,10 +18,11 @@
  * bilinear, bicubic, lanczos3, ewa_lanczos). Ctrl+Alt+1 sizes the window back to 1x.
  *
  * Keys go as raw PC scancodes (QEMU extended key events): layout-independent; on a macOS guest
- * Super = Cmd, Alt = Option. The keyboard is grabbed (the compositor's shortcuts inhibited, so
- * Super+... reaches the guest) whenever the window gains the keyboard; Ctrl+Alt+Super gives
- * the compositor its keys back until the window next gains it (a click elsewhere and back, or
- * the compositor's focus keys). Pointer is absolute, no mouse grab; the host cursor is hidden
+ * Super = Cmd, Alt = Option. A click in the window grabs the keyboard (the compositor's shortcuts
+ * inhibited, so Super+... reaches the guest); the click goes to the guest too. Focus alone
+ * doesn't grab, so focus-follows-mouse and the compositor's Super+drag keep working until the
+ * first click. Ctrl+Alt+Super, or the window losing focus, gives the compositor its keys back
+ * until the next click. Pointer is absolute, no mouse grab; the host cursor is hidden
  * over the window. A guest with a hardware cursor (Linux on virtio-vga) has QEMU send the
  * cursor shape (AlphaCursor, else RichCursor), drawn here at the mouse, scaled like the
  * screen. Otherwise (macOS on vmware-svga) the guest draws the cursor into its screen.
@@ -454,11 +455,8 @@ static int handle(rfbClient *cl, SDL_Event *e)
         dirty = 1;
         present();
         break;
-    case SDL_EVENT_WINDOW_FOCUS_GAINED:
-        if (!view_only && !grabbed) set_grab(1);
-        break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
-        if (grabbed) set_grab(0);   /* gained again on the next focus */
+        if (grabbed) set_grab(0);   /* taken again by the next click */
         break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         mouse_in = 0;
@@ -471,6 +469,11 @@ static int handle(rfbClient *cl, SDL_Event *e)
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (view_only) break;
+        /* Grab on a click, not on focus: with focus-follows-mouse, grabbing on focus took the
+         * compositor's Super+drag away the moment the pointer crossed the window. */
+        if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && !grabbed &&
+            (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS))
+            set_grab(1);
         if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) buttons |= button_mask(e->button.button);
         else buttons &= ~button_mask(e->button.button);
         pointer(cl, e->button.x, e->button.y);
@@ -548,7 +551,7 @@ int main(int argc, char **argv)
         "               default raw on 127.0.0.1/localhost/::1, libvncclient's (tight first) elsewhere\n"
         "  -n           view only: send no keyboard or mouse input\n"
         "  -v           print update/frame/pointer stats once a second\n"
-        "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x, Ctrl+Alt+Super releases the keyboard grab\n";
+        "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x; a click grabs the keyboard, Ctrl+Alt+Super releases it\n";
     static const struct option longopts[] = {
         { "encodings", required_argument, 0, 'e' },
         { "filter", required_argument, 0, 'f' },
