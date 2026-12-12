@@ -27,12 +27,18 @@
  * cursor shape (AlphaCursor, else RichCursor), drawn here at the mouse, scaled like the
  * screen. Otherwise (macOS on vmware-svga) the guest draws the cursor into its screen.
  *
+ * -r (remote resize): when the server can change its screen size (ExtendedDesktopSize, e.g.
+ * wayvnc on a headless output), resizing the window asks the server for a screen of the window's
+ * size in physical pixels, so the remote side stays at 1x instead of being scaled. Sent once the
+ * window has stopped changing for a moment; until the server answers, the old screen is scaled.
+ * A server without it, or one that refuses, is scaled as before.
+ *
  * -n (view only) sends no input at all, only watches; connects shared, like every connection.
  * The host cursor stays visible, and a guest cursor shape is drawn where the server says the
  * guest's cursor is (PointerPos), never at the mouse. QEMU doesn't send that position, so a
  * hardware cursor (virtio-vga) isn't shown; a cursor the guest draws into its screen is.
  *
- * Usage: sdlvnc [-v] [-n] [-f filter] [host] [port]  or  ... host:port
+ * Usage: sdlvnc [-v] [-n] [-r] [-f filter] [host] [port]  or  ... host:port
  *        (default 127.0.0.1 5901, filter nearest; -v: update/frame/pointer stats each second)
  * The port is a TCP port, always (not a VNC display number).
  */
@@ -53,6 +59,12 @@ static int gw, gh;          /* guest framebuffer size */
 static SDL_Rect dst;        /* where the guest lands, in drawable pixels */
 static char name[256] = "sdlvnc";
 static double fit;          /* exact scale factor of the limiting side */
+
+/* -r: ask the server for the window's size (ExtendedDesktopSize / SetDesktopSize) */
+static int remote_resize;
+static int rr_w, rr_h;      /* size last asked for */
+static Uint64 rr_t;         /* when the window last changed size; 0: nothing pending */
+#define RR_SETTLE_NS (200 * SDL_NS_PER_MS)
 
 /* -v: once a second, what the server sends and how fast we answer */
 static int verbose;
@@ -255,7 +267,8 @@ static rfbBool resize(rfbClient *cl)
         SDL_GL_SetSwapInterval(1);
         if (!render_init()) return FALSE;
     }
-    size_window_1x();
+    /* -r: the window decides the guest's size, not the other way round */
+    if (!remote_resize || !rr_w) size_window_1x();
     render_guest_size(w, h);
 
     layout(1);
@@ -443,6 +456,23 @@ static void release_modifiers(rfbClient *cl)
         SendExtendedKeyEvent(cl, 0, qnum(mods[i]), FALSE);
 }
 
+/* -r: once the window has settled, ask for a guest the size of the drawable */
+static void remote_resize_tick(rfbClient *cl)
+{
+    if (!rr_t || SDL_GetTicksNS() - rr_t < RR_SETTLE_NS) return;
+    rr_t = 0;
+    if (!cl->screen.width) {   /* the server never sent ExtendedDesktopSize: it can't resize */
+        if (verbose) fprintf(stderr, "sdlvnc: server can't resize its screen, scaling\n");
+        return;
+    }
+    int pw, ph;
+    SDL_GetWindowSizeInPixels(win, &pw, &ph);
+    if ((pw == gw && ph == gh) || (pw == rr_w && ph == rr_h)) return;
+    rr_w = pw; rr_h = ph;
+    fprintf(stderr, "sdlvnc: asking the server for %dx%d\n", pw, ph);
+    SendExtDesktopSize(cl, pw, ph);
+}
+
 /* returns 0 to quit */
 static int handle(rfbClient *cl, SDL_Event *e)
 {
@@ -451,6 +481,7 @@ static int handle(rfbClient *cl, SDL_Event *e)
         return 0;
     case SDL_EVENT_WINDOW_EXPOSED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        if (remote_resize && e->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) rr_t = SDL_GetTicksNS();
         layout(0);
         dirty = 1;
         present();
@@ -543,24 +574,26 @@ int main(int argc, char **argv)
     char *hostbuf = NULL;
     const char *encodings = NULL;
     static const char usage[] =
-        "usage: sdlvnc [-v] [-n] [-f filter] [-e encodings] [host] [port]\n"
-        "       sdlvnc [-v] [-n] [-f filter] [-e encodings] host:port\n"
+        "usage: sdlvnc [-v] [-n] [-r] [-f filter] [-e encodings] [host] [port]\n"
+        "       sdlvnc [-v] [-n] [-r] [-f filter] [-e encodings] host:port\n"
         "  host, port   default 127.0.0.1 5901; port is a TCP port\n"
         "  -f filter    nearest (default), sharp, bilinear, bicubic, lanczos3, ewa_lanczos\n"
         "  -e encodings libvncclient encodings, e.g. raw or \"tight zrle raw\";\n"
         "               default raw on 127.0.0.1/localhost/::1, libvncclient's (tight first) elsewhere\n"
         "  -n           view only: send no keyboard or mouse input\n"
+        "  -r           remote resize: resizing the window resizes the remote screen, if the server can\n"
         "  -v           print update/frame/pointer stats once a second\n"
         "keys: Ctrl+Alt+F filter, Ctrl+Alt+1 back to 1x; a click grabs the keyboard, Ctrl+Alt+Super releases it\n";
     static const struct option longopts[] = {
         { "encodings", required_argument, 0, 'e' },
         { "filter", required_argument, 0, 'f' },
         { "help", no_argument, 0, 'h' },
+        { "remote-resize", no_argument, 0, 'r' },
         { "verbose", no_argument, 0, 'v' },
         { "view-only", no_argument, 0, 'n' },
         { 0, 0, 0, 0 } };
     int c;
-    while ((c = getopt_long(argc, argv, "e:f:hnv", longopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "e:f:hnrv", longopts, NULL)) != -1) {
         switch (c) {
         case 'f': {
             int i = 0;
@@ -572,6 +605,7 @@ int main(int argc, char **argv)
         case 'e': encodings = optarg; break;
         case 'h': fputs(usage, stdout); return 0;
         case 'n': view_only = 1; break;
+        case 'r': remote_resize = 1; break;
         case 'v': verbose = 1; break;
         default: fputs(usage, stderr); return 1;
         }
@@ -625,6 +659,7 @@ int main(int argc, char **argv)
         int n = WaitForMessage(cl, 5000);   /* microseconds */
         if (n < 0) break;
         if (n > 0 && !HandleRFBServerMessage(cl)) break;
+        if (remote_resize) remote_resize_tick(cl);
         present();
         stats_tick();
     }

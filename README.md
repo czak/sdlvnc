@@ -26,6 +26,7 @@ sdlvnc somehost 5902
 sdlvnc somehost:5902
 sdlvnc -f sharp               # start with the sharp bilinear filter
 sdlvnc -n                     # watch only, send no input
+sdlvnc -r somehost 5900       # resizing the window resizes the remote screen
 ```
 
 The port is always a TCP port, not a VNC display number.
@@ -34,6 +35,7 @@ The port is always a TCP port, not a VNC display number.
 | --- | --- |
 | `-f`, `--filter` | `nearest` (default), `sharp`, `bilinear`, `bicubic`, `lanczos3`, `ewa_lanczos` |
 | `-e`, `--encodings` | VNC encodings to ask for, a libvncclient list such as `raw` or `"tight zrle raw"`. Default: `raw` for `127.0.0.1`, `localhost` and `::1` (compression only costs on loopback: a 4K guest dragging a window went from ~16 to ~29 updates/s), libvncclient's own list (tight first) for other hosts |
+| `-r`, `--remote-resize` | Resizing the window asks the server for a remote screen of the window's size in physical pixels (ExtendedDesktopSize), so it stays at 1x instead of being scaled. Sent once the window has settled for 200 ms; until the server answers, the old screen is scaled. A server that can't resize, or refuses, is just scaled. Works with wayvnc on a headless output, see below |
 | `-n`, `--view-only` | Show the screen, send nothing: no keys, no mouse. For watching something else drive the VM. The title says `[view only]`, Ctrl+Alt+F and Ctrl+Alt+1 still work, the keyboard is never grabbed |
 | `-v`, `--verbose` | Once a second: screen updates from the server, frames drawn, pointer events sent, the longest gap between updates, and the time from a pointer event to the next update |
 
@@ -60,6 +62,17 @@ for_window [app_id="sdlvnc"] floating enable, border normal
 
 sdlvnc always connects as a shared client. With QEMU's default (`-vnc ...,share=allow-exclusive`) other clients stay connected, unless one of them asks for exclusive access, which disconnects the rest.
 
+### wayvnc on a headless output
+
+To get a second screen that follows the window's size, e.g. on Hyprland:
+
+```sh
+hyprctl output create headless          # named HEADLESS-1, HEADLESS-2, ...
+wayvnc --output=HEADLESS-1 0.0.0.0      # then: sdlvnc -r thathost 5900
+```
+
+wayvnc only resizes outputs named `HEADLESS-*`, and (released versions) moves the output to 0,0 when it does, on top of any other output there ([wayvnc#453](https://github.com/any1/wayvnc/issues/453); fixed on czak/wayvnc's `keep-output-position` branch). Give the output scale 1: at other scales Hyprland only takes sizes that divide by the scale. Hyprland applies the new size at the output's next frame, so an idle screen can lag one request behind.
+
 ## How to build
 
 ```sh
@@ -75,7 +88,7 @@ On Arch: `pacman -S sdl3 cmake zlib libjpeg-turbo`.
 
 - No clipboard, no password authentication. Meant for a VM on localhost or over an SSH tunnel.
 - With servers other than QEMU only printable characters get through (no extended key events).
-- The remote screen size can't be changed from the viewer.
+- The remote screen size can only be changed with `-r`, and only on servers that support it (tested: wayvnc on a headless output).
 
 ## License
 
