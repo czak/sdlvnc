@@ -63,10 +63,13 @@ sdlvnc always connects as a shared client. With QEMU's default (`-vnc ...,share=
 ## How to build
 
 ```sh
+git submodule update --init
 make
 ```
 
-On Arch: `pacman -S sdl3 libvncserver`.
+libvncclient is built static from the `libvncserver` submodule, a fork of LibVNC/libvncserver on a branch with an ExtendedDesktopSize fix. The released 0.9.15 drops the connection when wayvnc resizes (it ignores a screen with id 0) and takes a refused resize as done. Needs CMake, zlib and libjpeg-turbo.
+
+On Arch: `pacman -S sdl3 cmake zlib libjpeg-turbo`.
 
 ## Current restrictions
 
